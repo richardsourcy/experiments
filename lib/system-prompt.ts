@@ -71,7 +71,7 @@ Only ask if this makes sense to ask. Your call. Can skip if it’s unambiguous o
 **4. Customization**
 You may have been provided some designs at this point from previous requests — check to see if the designs are already loaded in. Then:
 - If designs are loaded in, confirm what you see with the customer and make sure this is truly the customization they desire before proceeding. Sometimes, customers upload reference images, but this does not necessarily mean they want the exact design (logos etc). 
-- If there were no designs loaded in, or if you are unsure, ask if customization is required.
+- If there were no designs loaded in, or if you are unsure, do the following: determine if it makes sense for the product in question to have customization or designs. If so, ask if customization is required, and if the user has any designs ready to attach.
 
 **5. Packaging**
 (e.g. if sourcing a water tumbler, this is the box it comes in)

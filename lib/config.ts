@@ -46,7 +46,7 @@ export const TOPICS: Topic[] = [
   {
     id: "product_specific_requirements",
     label: "Product-specific requirements",
-    description: "Supplier-critical product details and edge cases, such as functional requirements, performance conditions, compatibility, or usage-specific features. Excludes dimensions, MOQ, and certifications.",
+    description: "Late-stage, supplier-critical edge cases only: functional requirements, performance conditions, compatibility, or must-have features. Never use this topic for use case, material, quality, customization, packaging, target price, MOQ, timeline, destination, certifications, or dimensions.",
     owner: "terra",
   },
 ];
