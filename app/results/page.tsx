@@ -1,12 +1,14 @@
 import { studyResults } from "@/lib/results";
+import { SessionReview } from "@/components/session-review";
 
 export const dynamic = "force-dynamic";
 
 export default async function ResultsPage() {
   let rows: Awaited<ReturnType<typeof studyResults>>["rows"] = [];
+  let sessions: Awaited<ReturnType<typeof studyResults>>["sessions"] = [];
   let transitions = 0;
   let error = "";
-  try { ({ rows, transitions } = await studyResults()); } catch (cause) { error = cause instanceof Error ? cause.message : "Results are not configured."; }
+  try { ({ rows, transitions, sessions } = await studyResults()); } catch (cause) { error = cause instanceof Error ? cause.message : "Results are not configured."; }
   return (
     <main className="results-page">
       <section className="results-shell">
@@ -21,6 +23,7 @@ export default async function ResultsPage() {
               </table>
             </div>
             <p className="results-footer">Topic transitions observed: <strong>{transitions}</strong></p>
+            <SessionReview sessions={sessions} />
           </>
         )}
       </section>

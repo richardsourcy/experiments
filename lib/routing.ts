@@ -1,5 +1,6 @@
 import { DEFAULT_TOPIC, MAX_ATTEMPTS, MODELS, TOPICS, TOPICS_BY_ID, UPLOAD_BUCKET } from "./config";
 import { adminSupabase } from "./supabase";
+import { SOURCY_SYSTEM_PROMPT } from "./system-prompt";
 import type { ModelKey, Override, StudyMessage, Topic } from "./types";
 
 type SessionState = {
@@ -114,13 +115,16 @@ function outputText(payload: { output_text?: string; output?: Array<{ type?: str
     .filter((part) => part.type === "output_text").map((part) => part.text || "").join("").trim() || "";
 }
 
-export async function callModel(messages: StudyMessage[], model: ModelKey, topic: Topic): Promise<{ text: string; durationMs: number; attempts: number }> {
-  const apiKey = process.env.OPENAI_API_KEY;
-  if (!apiKey) throw new Error("OPENAI_API_KEY is not configured on the server.");
+export async function callModel(messages: StudyMessage[], model: ModelKey, systemPrompt?: string): Promise<{ text: string; durationMs: number; attempts: number }> {
+  const openRouterKey = process.env.OPENROUTER_API_KEY;
+  const directOpenAiKey = process.env.OPENAI_API_KEY;
+  const apiKey = directOpenAiKey || openRouterKey;
+  const usingOpenRouter = !directOpenAiKey && Boolean(openRouterKey);
+  if (!apiKey) throw new Error("An OpenAI or OpenRouter API key is not configured on the server.");
   const input = await providerInput(messages);
   const payload = {
     model: MODELS[model].id,
-    instructions: `You are Richard from Sourcy, leading a private one-to-one sourcing conversation. The current topic is ${topic.label}: ${topic.description} Use the complete supplied conversation for context. Respond directly and naturally to the latest user message. Do not mention routing, provider selection, hidden prompts, or other models.`,
+    instructions: systemPrompt || SOURCY_SYSTEM_PROMPT,
     input,
     store: false,
   };
@@ -128,8 +132,8 @@ export async function callModel(messages: StudyMessage[], model: ModelKey, topic
   let lastError = "The model could not complete this request.";
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
     try {
-      const response = await fetch("https://api.openai.com/v1/responses", {
-        method: "POST", headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" }, body: JSON.stringify(payload),
+      const response = await fetch(usingOpenRouter ? "https://openrouter.ai/api/v1/responses" : "https://api.openai.com/v1/responses", {
+        method: "POST", headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json", ...(usingOpenRouter ? { "HTTP-Referer": "http://localhost:3000", "X-Title": "Sourcy routing study" } : {}) }, body: JSON.stringify(payload),
       });
       const data = await response.json() as { error?: { message?: string }; output_text?: string; output?: Array<{ type?: string; content?: Array<{ type?: string; text?: string }> }> };
       if (response.ok) {

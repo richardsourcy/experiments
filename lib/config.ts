@@ -6,8 +6,8 @@ export const MAX_ATTEMPTS = 3;
 export const UPLOAD_BUCKET = "study-uploads";
 
 export const MODELS: Record<ModelKey, { id: string; label: string }> = {
-  luna: { id: process.env.OPENAI_LUNA_MODEL || "gpt-5.6-luna", label: "Luna" },
-  terra: { id: process.env.OPENAI_TERRA_MODEL || "gpt-5.6-terra", label: "Terra" },
+  luna: { id: process.env.OPENAI_LUNA_MODEL || (!process.env.OPENAI_API_KEY && process.env.OPENROUTER_API_KEY ? "openai/gpt-5.6-luna" : "gpt-5.6-luna"), label: "Luna" },
+  terra: { id: process.env.OPENAI_TERRA_MODEL || (!process.env.OPENAI_API_KEY && process.env.OPENROUTER_API_KEY ? "openai/gpt-5.6-terra" : "gpt-5.6-terra"), label: "Terra" },
 };
 
 export const TOPICS: Topic[] = [

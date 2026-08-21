@@ -1,10 +1,12 @@
 "use client";
 
 import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
+import { SOURCY_SYSTEM_PROMPT } from "@/lib/system-prompt";
 import type { Override, StudyMessage } from "@/lib/types";
 
-type DisplayMessage = StudyMessage & { image_url?: string };
+type DisplayMessage = StudyMessage & { image_url?: string; pending?: boolean };
 const SESSION_KEY = "sourcy-routing-study-session";
+const DEV_PROMPT_KEY = "sourcy-routing-study-dev-system-prompt";
 
 function createSessionId() {
   return crypto.randomUUID().replaceAll("-", "");
@@ -19,6 +21,10 @@ export function StudyChat() {
   const [messages, setMessages] = useState<DisplayMessage[]>([]);
   const [text, setText] = useState("");
   const [override, setOverride] = useState<Override>("automatic");
+  const [modelPickerOpen, setModelPickerOpen] = useState(false);
+  const [devModeEnabled, setDevModeEnabled] = useState(false);
+  const [devPromptOpen, setDevPromptOpen] = useState(false);
+  const [systemPrompt, setSystemPrompt] = useState(SOURCY_SYSTEM_PROMPT);
   const [image, setImage] = useState<File | null>(null);
   const [status, setStatus] = useState("Ready.");
   const [sending, setSending] = useState(false);
@@ -33,6 +39,11 @@ export function StudyChat() {
     fetch(`/api/messages?sessionId=${encodeURIComponent(stored)}`).then(async (response) => response.ok ? response.json() : { messages: [] })
       .then((data) => setMessages(data.messages || [])).catch(() => setStatus("Could not load the previous conversation."));
   }, []);
+  useEffect(() => {
+    setDevModeEnabled(window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1");
+    const savedPrompt = window.localStorage.getItem(DEV_PROMPT_KEY);
+    if (savedPrompt) setSystemPrompt(savedPrompt);
+  }, []);
   useEffect(() => { bottom.current?.scrollIntoView({ behavior: "smooth", block: "end" }); }, [messages, sending]);
   useEffect(() => { if (!sending) textarea.current?.focus(); }, [sending]);
 
@@ -43,14 +54,23 @@ export function StudyChat() {
     setStatus("Sending…");
     const data = new FormData();
     data.set("sessionId", sessionId); data.set("text", text); data.set("override", override);
+    if (devModeEnabled) data.set("systemPrompt", systemPrompt);
     if (image) data.set("image", image);
     const preview = image ? URL.createObjectURL(image) : undefined;
+    const optimisticId = crypto.randomUUID();
+    setMessages((current) => [...current, {
+      id: optimisticId, session_id: sessionId, ordinal: current.length + 1, role: "user", content: text,
+      model_key: null, topic_id: null, routing_reason: null, duration_ms: null, attempts: null,
+      image_object_path: null, image_name: image?.name || null, image_mime_type: image?.type || null,
+      created_at: new Date().toISOString(), image_url: preview, pending: true,
+    }]);
+    setText(""); setImage(null); setOverride("automatic");
     try {
       const response = await fetch("/api/chat", { method: "POST", body: data });
       const payload = await response.json();
       if (!response.ok) throw new Error(payload.error || "Response failed.");
-      setMessages((current) => [...current, { ...payload.userMessage, image_url: preview }, payload.assistantMessage]);
-      setText(""); setImage(null); setOverride("automatic"); setStatus(payload.status || "Ready.");
+      setMessages((current) => [...current.filter((message) => message.id !== optimisticId), { ...payload.userMessage, image_url: preview }, payload.assistantMessage]);
+      setStatus(payload.status || "Ready.");
     } catch (error) {
       if (preview) URL.revokeObjectURL(preview);
       setStatus(error instanceof Error ? error.message : "Response failed.");
@@ -68,18 +88,51 @@ export function StudyChat() {
     if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void send(); }
   }
 
+  function saveSystemPrompt() {
+    const next = systemPrompt.trim();
+    if (!next) {
+      setStatus("The system prompt cannot be empty.");
+      return;
+    }
+    window.localStorage.setItem(DEV_PROMPT_KEY, next);
+    setSystemPrompt(next);
+    setDevPromptOpen(false);
+    setStatus("Local development system prompt saved.");
+    textarea.current?.focus();
+  }
+
+  function resetSystemPrompt() {
+    window.localStorage.removeItem(DEV_PROMPT_KEY);
+    setSystemPrompt(SOURCY_SYSTEM_PROMPT);
+    setStatus("Restored the default system prompt.");
+  }
+
   return <main className="study-shell">
-    <aside className="chat-sidebar">
-      <header className="sidebar-heading"><span>Chats</span><span aria-hidden>⋮</span></header>
-      <div className="contact-card"><span className="avatar">R</span><span><strong>Richard from Sourcy</strong><small>Guided sourcing conversation</small></span></div>
-    </aside>
-    <section className="chat-panel">
-      <header className="chat-header">Richard from Sourcy</header>
+    <div className="study-frame">
+      <aside className="chat-sidebar">
+        <header className="sidebar-heading"><span>Chats</span><span aria-hidden>⋮</span></header>
+        <div className="contact-card"><span className="avatar">R</span><span><strong>Richard from Sourcy</strong></span></div>
+      </aside>
+      <section className="chat-panel">
+      <header className="chat-header">
+        <div className="chat-person"><span className="avatar">R</span><span><strong>Richard from Sourcy</strong><small>{sending ? "typing…" : "ready to chat"}</small></span></div>
+        <div className="chat-actions">
+          {devModeEnabled && <button className="dev-mode" type="button" onClick={() => setDevPromptOpen((open) => !open)} disabled={sending} aria-expanded={devPromptOpen}>Dev mode</button>}
+          <button className="new-chat" type="button" onClick={newChat} disabled={sending}>New chat</button>
+        </div>
+      </header>
+      {devModeEnabled && devPromptOpen && <section className="dev-prompt-panel">
+        <div><strong>System prompt</strong><p>Local development only. This overrides the default prompt for the next messages you send.</p></div>
+        <textarea value={systemPrompt} onChange={(event) => setSystemPrompt(event.target.value)} aria-label="System prompt" spellCheck={false} disabled={sending} />
+        <div className="dev-prompt-actions"><button type="button" onClick={resetSystemPrompt} disabled={sending}>Restore default</button><button type="button" onClick={() => setDevPromptOpen(false)} disabled={sending}>Cancel</button><button type="button" onClick={saveSystemPrompt} disabled={sending}>Save system prompt</button></div>
+      </section>}
       <div className="message-area" aria-live="polite">
+        {messages.length === 0 && <div className="empty-chat">This is your conversation with <strong>Richard from Sourcy</strong>. Tell us what you&apos;d like to source to get started.</div>}
         {messages.map((message) => <article className={`message-row ${message.role}`} key={message.id}>
           <div className="message-bubble">
             {message.content && <p>{message.content}</p>}
             {message.image_url && <img src={message.image_url} alt={message.image_name || "Uploaded image"} />}
+            {message.role === "user" && message.pending && <small className="user-meta">Sending…</small>}
             {message.role === "assistant" && <small className="response-meta">{modelLabel(message.model_key)} · {((message.duration_ms || 0) / 1000).toFixed(2)}s · {message.attempts || 1} attempt{message.attempts === 1 ? "" : "s"}</small>}
           </div>
         </article>)}
@@ -87,22 +140,22 @@ export function StudyChat() {
         <div ref={bottom} />
       </div>
       <form className="composer" onSubmit={send}>
-        <div className="model-control"><label htmlFor="model-override">Next reply model <span>Internal one-turn override.</span></label>
-          <select id="model-override" value={override} onChange={(event) => setOverride(event.target.value as Override)} disabled={sending}>
-            <option value="automatic">Automatic</option><option value="luna">Switch to Luna for next reply</option><option value="terra">Switch to Terra for next reply</option>
-          </select>
-          <button className="new-chat" type="button" onClick={newChat} disabled={sending}>New chat</button>
-        </div>
+        {image && <div className="attachment-preview"><span>📷 {image.name}</span><button type="button" onClick={() => setImage(null)} aria-label={`Remove ${image.name}`}>×</button></div>}
         <div className="message-composer">
+          <input ref={fileInput} type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden onChange={(event) => setImage(event.target.files?.[0] || null)} />
+          <button className="attach-button" type="button" onClick={() => fileInput.current?.click()} disabled={sending} aria-label="Attach image" title="Attach image">＋</button>
           <textarea ref={textarea} value={text} onChange={(event) => setText(event.target.value)} onKeyDown={onKeyDown}
             onPaste={(event) => { const pasted = [...event.clipboardData.files].find((file) => file.type.startsWith("image/")); if (pasted) setImage(pasted); }}
-            placeholder="Message Richard from Sourcy…" rows={2} disabled={sending} />
-          <input ref={fileInput} type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden onChange={(event) => setImage(event.target.files?.[0] || null)} />
-          <button className="attach-button" type="button" onClick={() => fileInput.current?.click()} disabled={sending}>📎 {image ? image.name : "Attach image"}</button>
-          <button className="send-button" type="submit" disabled={sending || (!text.trim() && !image)}>{sending ? "Sending…" : "Send"}</button>
+            placeholder="Message Richard from Sourcy" rows={1} disabled={sending} />
+          <div className="composer-actions">
+            <button className="model-switch" type="button" onClick={() => setModelPickerOpen((open) => !open)} disabled={sending} aria-label="Choose the next reply model" title="Choose the next reply model">⇄</button>
+            {modelPickerOpen && <div className="model-menu"><p>Next reply model</p><button type="button" onClick={() => { setOverride("automatic"); setModelPickerOpen(false); }} className={override === "automatic" ? "selected" : ""}>Automatic</button><button type="button" onClick={() => { setOverride("luna"); setModelPickerOpen(false); }} className={override === "luna" ? "selected" : ""}>Luna</button><button type="button" onClick={() => { setOverride("terra"); setModelPickerOpen(false); }} className={override === "terra" ? "selected" : ""}>Terra</button></div>}
+            <button className="send-button" type="submit" disabled={sending || (!text.trim() && !image)} aria-label="Send message">{sending ? "…" : "➤"}</button>
+          </div>
         </div>
-        <p className="status-line">{status}</p>
+        <p className="status-line">{status === "Ready." ? "Paste or attach an image · Enter to send · Shift + Enter for a new line" : status}</p>
       </form>
     </section>
+    </div>
   </main>;
 }

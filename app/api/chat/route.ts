@@ -56,11 +56,13 @@ export async function POST(request: NextRequest) {
     const form = await request.formData();
     sessionId = String(form.get("sessionId") || "");
     const text = String(form.get("text") || "").trim();
+    const customSystemPrompt = String(form.get("systemPrompt") || "").trim();
     const overrideValue = String(form.get("override") || "automatic");
     const override: Override = overrideValue === "luna" || overrideValue === "terra" ? overrideValue : "automatic";
     const image = form.get("image");
     if (!validSessionId(sessionId)) return NextResponse.json({ error: "Invalid study session." }, { status: 400 });
     if (!text && !(image instanceof File && image.size)) return NextResponse.json({ error: "Write a message or attach an image." }, { status: 400 });
+    if (customSystemPrompt.length > 50_000) return NextResponse.json({ error: "The development system prompt is too long." }, { status: 400 });
     if (image instanceof File && image.size > MAX_IMAGE_BYTES) return NextResponse.json({ error: "Images must be 4 MB or smaller." }, { status: 400 });
     if (image instanceof File && image.size && !["image/png", "image/jpeg", "image/gif", "image/webp"].includes(image.type)) {
       return NextResponse.json({ error: "Use a PNG, JPEG, GIF, or WebP image." }, { status: 400 });
@@ -101,7 +103,7 @@ export async function POST(request: NextRequest) {
       image_mime_type: image instanceof File && image.size ? image.type : null,
     });
 
-    const reply = await callModel([...history, userMessage], model, route.topic);
+    const reply = await callModel([...history, userMessage], model, process.env.NODE_ENV === "development" && customSystemPrompt ? customSystemPrompt : undefined);
     const assistantMessage = await appendMessage({
       session_id: sessionId,
       ordinal: history.length + 2,
