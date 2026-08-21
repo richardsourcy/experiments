@@ -50,30 +50,38 @@ export function StudyChat() {
   async function send(event?: FormEvent) {
     event?.preventDefault();
     if (sending || !sessionId || (!text.trim() && !image)) return;
+    const messageText = text;
+    const selectedImage = image;
     setSending(true);
     setStatus("Sending…");
     const data = new FormData();
     data.set("sessionId", sessionId); data.set("text", text); data.set("override", override);
     if (devModeEnabled) data.set("systemPrompt", systemPrompt);
     if (image) data.set("image", image);
-    const preview = image ? URL.createObjectURL(image) : undefined;
+    const preview = selectedImage ? URL.createObjectURL(selectedImage) : undefined;
     const optimisticId = crypto.randomUUID();
     setMessages((current) => [...current, {
-      id: optimisticId, session_id: sessionId, ordinal: current.length + 1, role: "user", content: text,
+      id: optimisticId, session_id: sessionId, ordinal: current.length + 1, role: "user", content: messageText,
       model_key: null, topic_id: null, routing_reason: null, duration_ms: null, attempts: null,
-      image_object_path: null, image_name: image?.name || null, image_mime_type: image?.type || null,
+      image_object_path: null, image_name: selectedImage?.name || null, image_mime_type: selectedImage?.type || null,
       created_at: new Date().toISOString(), image_url: preview, pending: true,
     }]);
     setText(""); setImage(null); setOverride("automatic");
     try {
-      const response = await fetch("/api/chat", { method: "POST", body: data });
+      const controller = new AbortController();
+      const timeout = window.setTimeout(() => controller.abort(), 90_000);
+      const response = await fetch("/api/chat", { method: "POST", body: data, signal: controller.signal });
+      window.clearTimeout(timeout);
       const payload = await response.json();
       if (!response.ok) throw new Error(payload.error || "Response failed.");
       setMessages((current) => [...current.filter((message) => message.id !== optimisticId), { ...payload.userMessage, image_url: preview }, payload.assistantMessage]);
       setStatus(payload.status || "Ready.");
     } catch (error) {
       if (preview) URL.revokeObjectURL(preview);
-      setStatus(error instanceof Error ? error.message : "Response failed.");
+      setMessages((current) => current.filter((message) => message.id !== optimisticId));
+      setText(messageText);
+      setImage(selectedImage);
+      setStatus(error instanceof DOMException && error.name === "AbortError" ? "The response took too long. Your message is ready to send again." : error instanceof Error ? error.message : "Response failed.");
     } finally { setSending(false); }
   }
 
