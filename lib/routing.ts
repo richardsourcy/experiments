@@ -1,4 +1,4 @@
-import { DEFAULT_TOPIC, MAX_ATTEMPTS, MODELS, TOPICS, TOPICS_BY_ID, UPLOAD_BUCKET } from "./config";
+import { DEFAULT_TOPIC, MAX_ATTEMPTS, MODELS, nextTopic, TOPICS, TOPICS_BY_ID, UPLOAD_BUCKET } from "./config";
 import { adminSupabase } from "./supabase";
 import { SOURCY_SYSTEM_PROMPT } from "./system-prompt";
 import type { ModelKey, Override, StudyMessage, Topic } from "./types";
@@ -11,12 +11,12 @@ type SessionState = {
   candidate_count: number;
 };
 
-type Route = { topic: Topic; model: ModelKey; reason: string; routerLatencyMs: number; state: Pick<SessionState, "pending_candidate" | "candidate_count"> };
+type Route = { topic: Topic; nextTopic: Topic; model: ModelKey; reason: string; routerLatencyMs: number; state: Pick<SessionState, "pending_candidate" | "candidate_count"> };
 
 const sleep = (milliseconds: number) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
 function routerText(messages: StudyMessage[]) {
-  return messages.slice(-6).filter((message) => message.content).map((message) => ({ role: message.role, text: message.content }));
+  return messages.slice(-8).filter((message) => message.content).map((message) => ({ role: message.role, text: message.content }));
 }
 
 function parseJson(raw: string): Record<string, unknown> | null {
@@ -28,15 +28,17 @@ function parseJson(raw: string): Record<string, unknown> | null {
   }
 }
 
-async function geminiRoute(activeTopic: Topic, messages: StudyMessage[], incomingText: string): Promise<{ value: Record<string, unknown> | null; durationMs: number }> {
+async function geminiInterrupt(currentTopic: Topic, messages: StudyMessage[], incomingText: string): Promise<{ value: Record<string, unknown> | null; durationMs: number }> {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) return { value: null, durationMs: 0 };
   const model = process.env.GEMINI_ROUTER_MODEL || "gemini-3.5-flash-lite";
-  const prompt = "You are a private routing classifier for a guided conversation. Choose the topic that should own the next visible answer. A short acknowledgement or direct answer to the active question is a continuation. A clear return to an earlier topic is a backtrack. If a turn answers the active question and asks a new question, route to the new question. If two unresolved questions span topics, use the last explicit request. Use general for use case, material, quality, customization, packaging, target price, timeline, and destination. Product-specific requirements is only for late-stage supplier-critical edge cases, never for those earlier stages. If unsure, choose general. Never invent a topic ID. Return JSON only with topic_id, decision (continuation|new_topic|backtrack), and change_signal (explicit|ambiguous).";
+  const priorQuestion = [...messages].reverse().find((message) => message.role === "assistant")?.content || "No prior assistant question is available.";
+  const prompt = "You are a private interrupt classifier for a guided sourcing state machine. The declared current_stage owns the next reply by default. Decide whether the user is continuing that stage, explicitly jumping to another listed stage, or asking something off-flow. A terse answer such as a number, yes/no, or short phrase normally continues the declared current_stage. Only return jump when the user explicitly changes or returns to a different subject. Return JSON only: { decision: continue|jump|off_flow, stage_id?: one of the listed IDs }.";
   const payload = {
     systemInstruction: { parts: [{ text: prompt }] },
     contents: [{ role: "user", parts: [{ text: JSON.stringify({
-      active_topic: activeTopic,
+      current_stage: currentTopic,
+      prior_assistant_question: priorQuestion,
       topics: TOPICS,
       recent_conversation: routerText(messages),
       incoming_user_message: incomingText || "[The user attached an image without text.]",
@@ -63,44 +65,25 @@ async function geminiRoute(activeTopic: Topic, messages: StudyMessage[], incomin
 
 export async function selectRoute(session: SessionState, messages: StudyMessage[], incomingText: string, override: Override): Promise<Route> {
   const activeTopic = TOPICS_BY_ID[session.active_topic_id] || DEFAULT_TOPIC;
-  const unchanged = (reason: string, routerLatencyMs = 0): Route => ({
-    topic: activeTopic, model: activeTopic.owner, reason, routerLatencyMs,
+  const deterministic = (topic: Topic, reason: string, routerLatencyMs = 0): Route => ({
+    topic, nextTopic: nextTopic(topic), model: topic.owner, reason, routerLatencyMs,
     state: { pending_candidate: null, candidate_count: 0 },
   });
-  const defaultLuna = (reason: string, routerLatencyMs = 0): Route => ({
-    topic: DEFAULT_TOPIC, model: DEFAULT_TOPIC.owner, reason, routerLatencyMs,
+  const offFlow = (reason: string, routerLatencyMs = 0): Route => ({
+    topic: TOPICS_BY_ID.general, nextTopic: activeTopic, model: "luna", reason, routerLatencyMs,
     state: { pending_candidate: null, candidate_count: 0 },
   });
-  if (override !== "automatic") return { ...unchanged("manual_override"), model: override };
+  if (override !== "automatic") return { ...deterministic(activeTopic, "manual_override"), model: override };
 
-  const { value, durationMs } = await geminiRoute(activeTopic, messages, incomingText);
-  const candidateId = value?.topic_id;
-  const decision = value?.decision;
-  const signal = value?.change_signal;
-  if (typeof candidateId !== "string" || !(candidateId in TOPICS_BY_ID) || !["continuation", "new_topic", "backtrack"].includes(String(decision))) {
-    return defaultLuna("default_luna_router_unavailable", durationMs);
+  const needsInterruptCheck = /\?|\b(actually|instead|rather|change|switch|go back|back to|by the way|also|what about|why|how)\b/i.test(incomingText);
+  if (!needsInterruptCheck) return deterministic(activeTopic, "stage_default");
+  const { value, durationMs } = await geminiInterrupt(activeTopic, messages, incomingText);
+  if (value?.decision === "continue") return deterministic(activeTopic, "stage_continue", durationMs);
+  if (value?.decision === "jump" && typeof value.stage_id === "string" && value.stage_id in TOPICS_BY_ID) {
+    return deterministic(TOPICS_BY_ID[value.stage_id], "stage_jump", durationMs);
   }
-  if (candidateId === activeTopic.id) return unchanged("continuation", durationMs);
-  const candidate = TOPICS_BY_ID[candidateId];
-  // Leaving a specialist topic is deliberately immediate: the non-specialist stages always belong to Luna.
-  if (candidate.id === DEFAULT_TOPIC.id) return {
-    topic: candidate, model: candidate.owner, reason: String(decision), routerLatencyMs: durationMs,
-    state: { pending_candidate: null, candidate_count: 0 },
-  };
-  if (decision === "continuation") return unchanged("continuation", durationMs);
-  if (signal === "explicit") return {
-    topic: candidate, model: candidate.owner, reason: String(decision), routerLatencyMs: durationMs,
-    state: { pending_candidate: null, candidate_count: 0 },
-  };
-  const count = session.pending_candidate === candidateId ? session.candidate_count + 1 : 1;
-  if (count >= 2) return {
-    topic: candidate, model: candidate.owner, reason: `${decision}_confirmed`, routerLatencyMs: durationMs,
-    state: { pending_candidate: null, candidate_count: 0 },
-  };
-  return {
-    ...unchanged("continuation_sticky", durationMs),
-    state: { pending_candidate: candidateId, candidate_count: count },
-  };
+  if (value?.decision === "off_flow") return offFlow("stage_off_flow", durationMs);
+  return deterministic(activeTopic, "stage_default_router_unavailable", durationMs);
 }
 
 async function signedImageUrl(path: string): Promise<string> {

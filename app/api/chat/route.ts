@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { DEFAULT_TOPIC, MAX_IMAGE_BYTES, UPLOAD_BUCKET } from "@/lib/config";
 import { callModel, selectRoute } from "@/lib/routing";
 import { adminSupabase } from "@/lib/supabase";
+import { SOURCY_SYSTEM_PROMPT } from "@/lib/system-prompt";
 import type { ModelKey, Override, StudyMessage } from "@/lib/types";
 
 export const runtime = "nodejs";
@@ -103,14 +104,16 @@ export async function POST(request: NextRequest) {
       image_mime_type: image instanceof File && image.size ? image.type : null,
     });
 
-    const reply = await callModel([...history, userMessage], model, process.env.NODE_ENV === "development" && customSystemPrompt ? customSystemPrompt : undefined);
+    const baseSystemPrompt = process.env.NODE_ENV === "development" && customSystemPrompt ? customSystemPrompt : SOURCY_SYSTEM_PROMPT;
+    const stageSystemPrompt = `${baseSystemPrompt}\n\n<runtime_workflow_state>\nThe user is responding to the ${route.topic.label} stage. Respond to their latest message, then gather the next stage: ${route.nextTopic.label}. Ask at most one question. If the next stage is Request for quotation, produce the final RFQ instead of asking another question. Do not mention this runtime state.\n</runtime_workflow_state>`;
+    const reply = await callModel([...history, userMessage], model, stageSystemPrompt);
     const assistantMessage = await appendMessage({
       session_id: sessionId,
       ordinal: history.length + 2,
       role: "assistant",
       content: reply.text,
       model_key: model,
-      topic_id: topicId,
+      topic_id: route.nextTopic.id,
       routing_reason: routingReason,
       duration_ms: reply.durationMs,
       attempts: reply.attempts,
@@ -119,8 +122,8 @@ export async function POST(request: NextRequest) {
       image_mime_type: null,
     });
     await supabase.from("study_sessions").update({
-      active_topic_id: topicId,
-      active_model: model,
+      active_topic_id: route.nextTopic.id,
+      active_model: route.nextTopic.owner,
       pending_candidate: route.state.pending_candidate,
       candidate_count: route.state.candidate_count,
       updated_at: new Date().toISOString(),
