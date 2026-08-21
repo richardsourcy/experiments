@@ -4,6 +4,7 @@ export const STUDY_NAME = "Sourcy guided chat";
 export const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
 export const MAX_ATTEMPTS = 3;
 export const UPLOAD_BUCKET = "study-uploads";
+export const DEFAULT_MODEL: ModelKey = "terra";
 
 const usingDirectOpenAi = Boolean(process.env.OPENAI_API_KEY);
 

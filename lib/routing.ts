@@ -1,4 +1,4 @@
-import { DEFAULT_TOPIC, MAX_ATTEMPTS, MODELS, nextTopic, TOPICS, TOPICS_BY_ID, UPLOAD_BUCKET } from "./config";
+import { DEFAULT_MODEL, DEFAULT_TOPIC, MAX_ATTEMPTS, MODELS, nextTopic, TOPICS, TOPICS_BY_ID, UPLOAD_BUCKET } from "./config";
 import { adminSupabase } from "./supabase";
 import { SOURCY_SYSTEM_PROMPT } from "./system-prompt";
 import type { ModelKey, Override, StudyMessage, Topic } from "./types";
@@ -66,11 +66,11 @@ async function geminiInterrupt(currentTopic: Topic, messages: StudyMessage[], in
 export async function selectRoute(session: SessionState, messages: StudyMessage[], incomingText: string, override: Override): Promise<Route> {
   const activeTopic = TOPICS_BY_ID[session.active_topic_id] || DEFAULT_TOPIC;
   const deterministic = (topic: Topic, reason: string, routerLatencyMs = 0): Route => ({
-    topic, nextTopic: nextTopic(topic), model: topic.owner, reason, routerLatencyMs,
+    topic, nextTopic: nextTopic(topic), model: DEFAULT_MODEL, reason, routerLatencyMs,
     state: { pending_candidate: null, candidate_count: 0 },
   });
   const offFlow = (reason: string, routerLatencyMs = 0): Route => ({
-    topic: TOPICS_BY_ID.general, nextTopic: activeTopic, model: "luna", reason, routerLatencyMs,
+    topic: TOPICS_BY_ID.general, nextTopic: activeTopic, model: DEFAULT_MODEL, reason, routerLatencyMs,
     state: { pending_candidate: null, candidate_count: 0 },
   });
   if (override !== "automatic") return { ...deterministic(activeTopic, "manual_override"), model: override };

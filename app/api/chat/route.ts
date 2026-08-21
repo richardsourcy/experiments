@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { DEFAULT_TOPIC, MAX_IMAGE_BYTES, UPLOAD_BUCKET } from "@/lib/config";
+import { DEFAULT_MODEL, DEFAULT_TOPIC, MAX_IMAGE_BYTES, UPLOAD_BUCKET } from "@/lib/config";
 import { callModel, selectRoute } from "@/lib/routing";
 import { adminSupabase } from "@/lib/supabase";
 import { SOURCY_SYSTEM_PROMPT } from "@/lib/system-prompt";
@@ -27,7 +27,7 @@ async function sessionState(sessionId: string): Promise<SessionState> {
   const created = {
     id: sessionId,
     active_topic_id: DEFAULT_TOPIC.id,
-    active_model: DEFAULT_TOPIC.owner,
+    active_model: DEFAULT_MODEL,
     pending_candidate: null,
     candidate_count: 0,
   };
@@ -49,7 +49,7 @@ async function recordEvent(event: Record<string, unknown>) {
 
 export async function POST(request: NextRequest) {
   let sessionId = "";
-  let model: ModelKey = "luna";
+  let model: ModelKey = DEFAULT_MODEL;
   let topicId = DEFAULT_TOPIC.id;
   let routingReason = "failed";
   let userMessage: StudyMessage | null = null;
@@ -123,7 +123,7 @@ export async function POST(request: NextRequest) {
     });
     await supabase.from("study_sessions").update({
       active_topic_id: route.nextTopic.id,
-      active_model: route.nextTopic.owner,
+      active_model: DEFAULT_MODEL,
       pending_candidate: route.state.pending_candidate,
       candidate_count: route.state.candidate_count,
       updated_at: new Date().toISOString(),
