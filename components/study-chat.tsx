@@ -6,7 +6,7 @@ import type { Override, StudyMessage } from "@/lib/types";
 
 type DisplayMessage = StudyMessage & { image_url?: string; pending?: boolean };
 const SESSION_KEY = "sourcy-routing-study-session";
-const DEV_PROMPT_KEY = "sourcy-routing-study-dev-system-prompt";
+const DEV_PROMPT_KEY = "sourcy-routing-study-dev-system-prompt-v2";
 
 function createSessionId() {
   return crypto.randomUUID().replaceAll("-", "");
