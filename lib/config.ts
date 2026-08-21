@@ -31,6 +31,24 @@ export const TOPICS: Topic[] = [
     description: "Dimensions, measurements, sizing, proportions, and physical specifications.",
     owner: "terra",
   },
+  {
+    id: "minimum_order_quantity",
+    label: "Minimum order quantity",
+    description: "MOQ, unit quantities, piece counts, boxes, pack sizes, quantity splits, and low-MOQ feasibility.",
+    owner: "terra",
+  },
+  {
+    id: "certifications",
+    label: "Certifications and compliance",
+    description: "Required certifications, safety standards, regulatory compliance, testing, and destination-specific product requirements.",
+    owner: "terra",
+  },
+  {
+    id: "product_specific_requirements",
+    label: "Product-specific requirements",
+    description: "Supplier-critical product details and edge cases, such as functional requirements, performance conditions, compatibility, or usage-specific features. Excludes dimensions, MOQ, and certifications.",
+    owner: "terra",
+  },
 ];
 
 export const TOPICS_BY_ID = Object.fromEntries(TOPICS.map((topic) => [topic.id, topic])) as Record<string, Topic>;
