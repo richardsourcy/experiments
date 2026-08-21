@@ -56,7 +56,7 @@ export async function studyResults(): Promise<{ rows: ResultRow[]; transitions: 
       failureRate: `${Math.round(100 * (1 - durations.length / values.length))}%`,
     }];
   });
-  const transitions = events.filter((event) => !["continuation", "continuation_sticky", "manual_override"].includes(event.routing_reason || "")).length;
+  const transitions = events.filter((event) => ["new_topic", "new_topic_confirmed", "backtrack", "backtrack_confirmed"].includes(event.routing_reason || "")).length;
   const sessions = (sessionData || []) as SessionRow[];
   if (!sessions.length) return { rows, transitions, sessions: [] };
 
