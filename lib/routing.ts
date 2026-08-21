@@ -41,7 +41,7 @@ async function geminiRoute(activeTopic: Topic, messages: StudyMessage[], incomin
       recent_conversation: routerText(messages),
       incoming_user_message: incomingText || "[The user attached an image without text.]",
     }) }] }],
-    generationConfig: { responseMimeType: "application/json", maxOutputTokens: 80, temperature: 0 },
+    generationConfig: { responseMimeType: "application/json", maxOutputTokens: 80 },
   };
   const started = performance.now();
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
