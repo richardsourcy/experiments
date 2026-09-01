@@ -1,0 +1,68 @@
+import { z } from "zod";
+
+export const researchFindingSchema = z.object({
+  title: z.string().min(1),
+  detail: z.string().min(1),
+  whyItMatters: z.string().min(1),
+  priority: z.enum(["essential", "quote_affecting", "optional"]),
+  sourceLabel: z.string().min(1),
+  sourceUrl: z.string().url().nullable(),
+  sourceType: z.enum(["primary", "manufacturer", "supplier", "secondary", "model_knowledge"]),
+  confidence: z.enum(["high", "medium", "low"]),
+});
+
+export const researchOutputSchema = z.object({
+  productInterpretation: z.string(),
+  findings: z.array(researchFindingSchema).max(12),
+});
+
+const factSchema = z.object({
+  key: z.string().min(1),
+  label: z.string().min(1),
+  value: z.string(),
+  status: z.enum(["confirmed", "inferred", "market_guidance", "unknown"]),
+  source: z.enum(["user", "image", "research", "inference"]),
+});
+
+const requirementSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().min(1),
+  rationale: z.string().min(1),
+  supplierReason: z.string().min(1),
+  priority: z.enum(["essential", "quote_affecting", "optional"]),
+  requiredFactKeys: z.array(z.string()),
+  optionalFactKeys: z.array(z.string()),
+  completionRule: z.string().min(1),
+  dependencies: z.array(z.string()),
+  suggestedQuestion: z.string().min(1),
+  ownerModel: z.enum(["luna", "terra"]),
+  researchFindingIds: z.array(z.string()),
+  status: z.enum(["not_started", "in_progress", "completed", "user_does_not_know", "not_applicable", "invalidated"]),
+});
+
+export const planOutputSchema = z.object({
+  productSummary: z.string().min(1),
+  eligibility: z.object({ allowed: z.boolean(), reason: z.string().nullable() }),
+  facts: z.array(factSchema),
+  requirements: z.array(requirementSchema).min(1).max(18),
+  currentRequirementId: z.string().nullable(),
+});
+
+export const turnOutputSchema = z.object({
+  reply: z.string().min(1),
+  factUpdates: z.array(z.object({
+    key: z.string().min(1),
+    label: z.string().min(1),
+    value: z.string(),
+    status: z.enum(["confirmed", "inferred", "market_guidance", "unknown"]),
+    source: z.enum(["user", "image", "research", "inference"]),
+  })).max(20),
+  currentRequirementStatus: z.enum(["in_progress", "completed", "user_does_not_know", "not_applicable"]),
+  completionReason: z.string().min(1),
+  nextRequirementId: z.string().nullable(),
+  needsReplan: z.boolean(),
+  replanReason: z.string().nullable(),
+});
+
+export type PlanOutput = z.infer<typeof planOutputSchema>;
+export type TurnOutput = z.infer<typeof turnOutputSchema>;

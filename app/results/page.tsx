@@ -12,7 +12,7 @@ export default async function ResultsPage() {
   return (
     <main className="results-page">
       <section className="results-shell">
-        <p className="eyebrow">Sourcy routing study</p>
+        <p className="eyebrow">Sourcy planner study</p>
         <h1>Study results</h1>
         <p className="subtle">Aggregate response reliability and latency across all recorded participants.</p>
         {error ? <p className="results-error">{error}</p> : (
@@ -22,7 +22,7 @@ export default async function ResultsPage() {
                 <tbody>{rows.length ? rows.map((row) => <tr key={row.model}><td>{row.model}</td><td>{row.responses}</td><td>{row.p50}</td><td>{row.p95}</td><td>{row.p99}</td><td>{row.failureRate}</td></tr>) : <tr><td colSpan={6} className="empty-state">No responses recorded yet.</td></tr>}</tbody>
               </table>
             </div>
-            <p className="results-footer">Topic transitions observed: <strong>{transitions}</strong></p>
+            <p className="results-footer">Plan revisions observed: <strong>{transitions}</strong></p>
             <SessionReview sessions={sessions} />
           </>
         )}

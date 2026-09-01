@@ -35,6 +35,19 @@ function SessionCard({ session, favorite, title, onFavorite, onRename, initially
           {message.role === "assistant" && <small>{message.model_key === "terra" ? "Terra" : "Luna"} · {message.duration_ms === null ? "No response time" : `${(message.duration_ms / 1000).toFixed(2)}s`} · {message.attempts || 1} attempt{message.attempts === 1 ? "" : "s"}{message.topic_id ? ` · ${message.topic_id}` : ""}</small>}
         </div>
       </article>) : <p className="empty-session">No messages were stored for this conversation.</p>}
+      {session.latestPlan && <section className="planner-review">
+        <div className="planner-review-heading"><strong>Planner state · v{session.latestPlan.version}</strong><span>{session.latestPlan.productSummary}</span></div>
+        <div className="planner-review-grid">
+          <div><small>Confirmed state</small><p>{session.latestPlan.facts.length} fact{session.latestPlan.facts.length === 1 ? "" : "s"}</p></div>
+          <div><small>Research</small><p>{session.latestPlan.research.length} finding{session.latestPlan.research.length === 1 ? "" : "s"}</p></div>
+          <div><small>Current requirement</small><p>{session.latestPlan.currentRequirementId || "Complete"}</p></div>
+          <div><small>Replanned</small><p>{session.latestPlan.version > 1 ? `${session.latestPlan.version - 1} time${session.latestPlan.version === 2 ? "" : "s"}` : "No"}</p></div>
+        </div>
+        <details><summary>Requirements</summary><ol>{session.latestPlan.requirements.map((requirement) => <li key={requirement.id}><span>{requirement.label}</span><small>{requirement.priority.replace("_", " ")} · {requirement.ownerModel === "terra" ? "Terra" : "Luna"} · {requirement.status.replaceAll("_", " ")}</small></li>)}</ol></details>
+        <details><summary>Facts</summary>{session.latestPlan.facts.length ? <dl>{session.latestPlan.facts.map((fact) => <div key={fact.key}><dt>{fact.label}</dt><dd>{fact.value} <small>· {fact.status} · {fact.source}</small></dd></div>)}</dl> : <p>No facts recorded yet.</p>}</details>
+        <details><summary>Research findings</summary>{session.latestPlan.research.length ? <ul>{session.latestPlan.research.map((finding) => <li key={finding.id}><strong>{finding.title}</strong><p>{finding.detail}</p><small>{finding.priority.replace("_", " ")} · {finding.confidence} confidence · {finding.sourceUrl ? <a href={finding.sourceUrl} target="_blank" rel="noreferrer">{finding.sourceLabel}</a> : finding.sourceLabel}</small></li>)}</ul> : <p>No research findings were available.</p>}</details>
+        <details><summary>Turn decisions ({session.decisions.length})</summary>{session.decisions.length ? <ol>{session.decisions.map((decision) => <li key={decision.id}><span>{decision.requirement_id || "No active requirement"}</span><small>{decision.model_key === "terra" ? "Terra" : "Luna"} · proposed {decision.proposed_status || "—"} · applied {decision.applied_status || "—"}{decision.needs_replan ? " · replan" : ""}</small><p>{decision.decision_reason}</p></li>)}</ol> : <p>No planner decisions recorded yet.</p>}</details>
+      </section>}
     </div>}
   </article>;
 }

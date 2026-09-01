@@ -1,10 +1,12 @@
-# Sourcy routing study
+# Sourcy planner study
 
-A standalone Next.js participant study: one WhatsApp-style conversation with **Richard from Sourcy**. The app routes configured sourcing topics to GPT-5.6 Terra and the remaining turns to GPT-5.6 Luna, while recording durable study data in Supabase.
+A standalone Next.js participant study: one WhatsApp-style conversation with **Richard from Sourcy**. A research-backed planner builds a product-specific quote-readiness plan, stores confirmed facts separately from assumptions, and supplies just-in-time context to GPT-5.6 Luna or Terra. There is no per-message topic router.
 
 ## Setup
 
-1. In Supabase, open the SQL Editor and run [`supabase/migrations/001_study.sql`](supabase/migrations/001_study.sql).
+1. In Supabase, open the SQL Editor and run the migrations in order:
+   - [`supabase/migrations/001_study.sql`](supabase/migrations/001_study.sql)
+   - [`supabase/migrations/002_planner_v3.sql`](supabase/migrations/002_planner_v3.sql)
 2. Copy `.env.example` to `.env.local` and set the server-side values. Do not commit this file and do not expose any value as `NEXT_PUBLIC_*`.
 3. Install and run:
 
@@ -17,9 +19,20 @@ A standalone Next.js participant study: one WhatsApp-style conversation with **R
 
 ## What is retained
 
-Supabase stores anonymous session IDs, messages, routing snapshots, response duration, retry attempts, failure events, and uploaded images. Images are stored in the private `study-uploads` bucket. The model APIs receive the entire selected conversation history; images are supplied again when a later provider needs them.
+Supabase stores anonymous conversation IDs, messages, plans, research findings and sources, fact state, completion decisions, response duration, retry attempts, failure events, and uploaded images. Images are stored in the private `study-uploads` bucket and are supplied again when they remain relevant.
 
-The participant app deliberately contains no link to researcher metrics. Aggregate metrics are available at `/results` and include p50/p95/p99 latency, failures, and routing transitions; no transcripts are shown there.
+The participant app deliberately contains no link to researcher metrics. Researcher results are available at `/results` and include p50/p95/p99 response latency, failures, participant transcripts, planner requirements, research, fact state, and completion decisions.
+
+## Planner flow
+
+1. Four research streams run in parallel: supplier quote inputs, product edge cases, compliance, and commercial feasibility.
+2. Terra compiles the findings and conversation into a validated sourcing plan.
+3. The current requirement, relevant facts, supporting research, and the next likely requirement are supplied just in time to the selected writer model.
+4. The writer proposes fact updates and completion in structured output.
+5. The application applies completion only when required facts exist or the user explicitly resolves the requirement as unknown/not applicable.
+6. Material corrections trigger a fresh research and planning pass while preserving confirmed facts.
+
+With a direct OpenAI key, research can use live web search. With only an OpenRouter key, the planner still runs but marks uncited findings as model knowledge.
 
 ## Security
 

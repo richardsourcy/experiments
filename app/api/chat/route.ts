@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
-import { DEFAULT_MODEL, DEFAULT_TOPIC, MAX_IMAGE_BYTES, UPLOAD_BUCKET } from "@/lib/config";
-import { callModel, selectRoute } from "@/lib/routing";
+import { DEFAULT_MODEL, LEGACY_DEFAULT_TOPIC_ID, MAX_IMAGE_BYTES, UPLOAD_BUCKET } from "@/lib/config";
+import { createPlan, loadPlan, recordTurnDecision, runPlannedTurn } from "@/lib/planner";
 import { adminSupabase } from "@/lib/supabase";
 import { SOURCY_SYSTEM_PROMPT } from "@/lib/system-prompt";
 import type { ModelKey, Override, StudyMessage } from "@/lib/types";
@@ -11,29 +11,20 @@ export const dynamic = "force-dynamic";
 const validSessionId = (value: string) => /^[a-zA-Z0-9-]{16,80}$/.test(value);
 const safeFilename = (name: string) => name.toLowerCase().replace(/[^a-z0-9._-]/g, "-").slice(-120) || "image";
 
-type SessionState = {
-  id: string;
-  active_topic_id: string;
-  active_model: ModelKey;
-  pending_candidate: string | null;
-  candidate_count: number;
-};
-
-async function sessionState(sessionId: string): Promise<SessionState> {
+async function ensureSession(sessionId: string): Promise<void> {
   const supabase = adminSupabase();
   const { data, error } = await supabase.from("study_sessions").select("*").eq("id", sessionId).maybeSingle();
   if (error) throw new Error(error.message);
-  if (data) return data as SessionState;
+  if (data) return;
   const created = {
     id: sessionId,
-    active_topic_id: DEFAULT_TOPIC.id,
+    active_topic_id: LEGACY_DEFAULT_TOPIC_ID,
     active_model: DEFAULT_MODEL,
     pending_candidate: null,
     candidate_count: 0,
   };
   const { error: insertError } = await supabase.from("study_sessions").insert(created);
   if (insertError) throw new Error(insertError.message);
-  return created;
 }
 
 async function appendMessage(message: Omit<StudyMessage, "id" | "created_at">): Promise<StudyMessage> {
@@ -50,8 +41,8 @@ async function recordEvent(event: Record<string, unknown>) {
 export async function POST(request: NextRequest) {
   let sessionId = "";
   let model: ModelKey = DEFAULT_MODEL;
-  let topicId = DEFAULT_TOPIC.id;
-  let routingReason = "failed";
+  let requirementId: string | null = null;
+  let decisionReason = "planner_v3_failed";
   let userMessage: StudyMessage | null = null;
   try {
     const form = await request.formData();
@@ -70,14 +61,10 @@ export async function POST(request: NextRequest) {
     }
 
     const supabase = adminSupabase();
-    const state = await sessionState(sessionId);
+    await ensureSession(sessionId);
     const { data: existing, error: historyError } = await supabase.from("study_messages").select("*").eq("session_id", sessionId).order("ordinal");
     if (historyError) throw new Error(historyError.message);
     const history = (existing || []) as StudyMessage[];
-    const route = await selectRoute(state, history, text, override);
-    model = route.model;
-    topicId = route.topic.id;
-    routingReason = route.reason;
 
     let imageObjectPath: string | null = null;
     if (image instanceof File && image.size) {
@@ -95,8 +82,8 @@ export async function POST(request: NextRequest) {
       role: "user",
       content: text,
       model_key: null,
-      topic_id: topicId,
-      routing_reason: routingReason,
+      topic_id: null,
+      routing_reason: "planner_v3",
       duration_ms: null,
       attempts: null,
       image_object_path: imageObjectPath,
@@ -105,36 +92,57 @@ export async function POST(request: NextRequest) {
     });
 
     const baseSystemPrompt = process.env.NODE_ENV === "development" && customSystemPrompt ? customSystemPrompt : SOURCY_SYSTEM_PROMPT;
-    const stageSystemPrompt = `${baseSystemPrompt}\n\n<runtime_workflow_state>\nThe user is responding to the ${route.topic.label} stage. Respond to their latest message, then gather the next stage: ${route.nextTopic.label}. Ask at most one question. If the next stage is Request for quotation, produce the final RFQ instead of asking another question. Do not mention this runtime state.\n</runtime_workflow_state>`;
-    const reply = await callModel([...history, userMessage], model, stageSystemPrompt);
+    let plan = await loadPlan(sessionId);
+    let initialTimings = { plannerLatencyMs: 0, researchLatencyMs: 0 };
+    if (!plan || (!plan.currentRequirementId && plan.eligibility.allowed) || (!plan.eligibility.allowed && history.length > 0)) {
+      const created = await createPlan(sessionId, [...history, userMessage], plan, plan ? "New information after the previous plan ended" : null);
+      plan = created.plan;
+      initialTimings = created.timings;
+    }
+    const result = await runPlannedTurn({
+      sessionId,
+      messages: [...history, userMessage],
+      plan,
+      override,
+      baseSystemPrompt,
+      latestUserMessageId: userMessage.id,
+      initialTimings,
+    });
+    model = result.model;
+    requirementId = result.requirementId;
+    decisionReason = result.decisionReason;
     const assistantMessage = await appendMessage({
       session_id: sessionId,
       ordinal: history.length + 2,
       role: "assistant",
-      content: reply.text,
+      content: result.text,
       model_key: model,
-      topic_id: route.nextTopic.id,
-      routing_reason: routingReason,
-      duration_ms: reply.durationMs,
-      attempts: reply.attempts,
+      topic_id: result.plan.currentRequirementId,
+      routing_reason: result.needsReplan ? "planner_v3_replan" : "planner_v3",
+      duration_ms: result.durationMs,
+      attempts: result.attempts,
       image_object_path: null,
       image_name: null,
       image_mime_type: null,
     });
-    await supabase.from("study_sessions").update({
-      active_topic_id: route.nextTopic.id,
-      active_model: DEFAULT_MODEL,
-      pending_candidate: route.state.pending_candidate,
-      candidate_count: route.state.candidate_count,
-      updated_at: new Date().toISOString(),
-    }).eq("id", sessionId);
-    await recordEvent({ kind: "response", session_id: sessionId, model_key: model, topic_id: topicId, routing_reason: routingReason, router_latency_ms: route.routerLatencyMs, duration_ms: reply.durationMs, attempts: reply.attempts, success: true });
+    await recordTurnDecision({ sessionId, userMessageId: userMessage.id, assistantMessageId: assistantMessage.id, result });
+    await recordEvent({
+      kind: "response",
+      session_id: sessionId,
+      model_key: model,
+      topic_id: requirementId,
+      routing_reason: result.needsReplan ? "planner_v3_replan" : "planner_v3",
+      router_latency_ms: result.timings.plannerLatencyMs + result.timings.researchLatencyMs,
+      duration_ms: result.durationMs,
+      attempts: result.attempts,
+      success: true,
+    });
     return NextResponse.json({ userMessage, assistantMessage, status: `${model === "luna" ? "Luna" : "Terra"} replied.` });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Response failed.";
     if (sessionId && validSessionId(sessionId)) {
       try {
-        if (userMessage) await recordEvent({ kind: "response", session_id: sessionId, model_key: model, topic_id: topicId, routing_reason: routingReason, router_latency_ms: 0, duration_ms: 0, attempts: 3, success: false });
+        if (userMessage) await recordEvent({ kind: "response", session_id: sessionId, model_key: model, topic_id: requirementId, routing_reason: decisionReason, router_latency_ms: 0, duration_ms: 0, attempts: 3, success: false });
       } catch { /* preserve the original model error */ }
     }
     return NextResponse.json({ error: message }, { status: 500 });
