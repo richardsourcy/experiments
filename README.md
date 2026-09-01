@@ -19,7 +19,7 @@ A standalone Next.js participant study: one WhatsApp-style conversation with **R
 
 ## What is retained
 
-Supabase stores anonymous conversation IDs, messages, plans, research findings and sources, fact state, completion decisions, response duration, retry attempts, failure events, and uploaded images. Images are stored in the private `study-uploads` bucket and are supplied again when they remain relevant.
+Supabase stores anonymous conversation IDs, messages, plans, research findings and sources, fact state, completion decisions, end-to-end server response duration, retry attempts, failure events, and uploaded images. Images are stored in the private `study-uploads` bucket and are supplied again when they remain relevant.
 
 The participant app deliberately contains no link to researcher metrics. Researcher results are available at `/results` and include p50/p95/p99 response latency, failures, participant transcripts, planner requirements, research, fact state, and completion decisions.
 

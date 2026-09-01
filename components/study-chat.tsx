@@ -174,7 +174,7 @@ export function StudyChat() {
               {message.content && <p>{message.content}</p>}
               {message.image_url && <img src={message.image_url} alt={message.image_name || "Uploaded image"} />}
               {message.role === "user" && message.pending && <small className="user-meta">Sending…</small>}
-              {message.role === "assistant" && <small className="response-meta">{modelLabel(message.model_key)} · {((message.duration_ms || 0) / 1000).toFixed(2)}s · {message.attempts || 1} attempt{message.attempts === 1 ? "" : "s"}</small>}
+              {message.role === "assistant" && <small className="response-meta" title="End-to-end response time">{modelLabel(message.model_key)} · {((message.duration_ms || 0) / 1000).toFixed(2)}s · {message.attempts || 1} attempt{message.attempts === 1 ? "" : "s"}</small>}
             </div>
           </article>
           {verboseReplies && message.role === "assistant" && debugLogs.filter((log) => log.assistantMessageId === message.id).map((log) => <article className="message-row assistant debug-log" key={log.id}>

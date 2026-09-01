@@ -623,9 +623,9 @@ export async function runPlannedTurn(args: { sessionId: string; messages: StudyM
   };
 }
 
-export async function recordTurnDecision(args: { sessionId: string; userMessageId: string; assistantMessageId: string; result: TurnResult }) {
+export async function recordTurnDecision(args: { sessionId: string; userMessageId: string; assistantMessageId: string; result: TurnResult; responseDurationMs?: number }) {
   const { result } = args;
-  const { error } = await adminSupabase().from("study_turn_decisions").insert({
+  const { data, error } = await adminSupabase().from("study_turn_decisions").insert({
     session_id: args.sessionId,
     user_message_id: args.userMessageId,
     assistant_message_id: args.assistantMessageId,
@@ -642,7 +642,8 @@ export async function recordTurnDecision(args: { sessionId: string; userMessageI
     fact_updates: result.factUpdates,
     planner_latency_ms: result.timings.plannerLatencyMs,
     research_latency_ms: result.timings.researchLatencyMs,
-    response_latency_ms: result.durationMs,
-  });
-  if (error) throw new Error(error.message);
+    response_latency_ms: args.responseDurationMs ?? result.durationMs,
+  }).select("id").single();
+  if (error || !data) throw new Error(error?.message || "Could not store the turn decision.");
+  return data.id as string;
 }

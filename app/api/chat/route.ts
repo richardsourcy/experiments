@@ -35,11 +35,13 @@ async function appendMessage(message: Omit<StudyMessage, "id" | "created_at">): 
 }
 
 async function recordEvent(event: Record<string, unknown>) {
-  const { error } = await adminSupabase().from("study_events").insert(event);
-  if (error) throw new Error(error.message);
+  const { data, error } = await adminSupabase().from("study_events").insert(event).select("id").single();
+  if (error || !data) throw new Error(error?.message || "Could not store the study event.");
+  return data.id as string;
 }
 
 export async function POST(request: NextRequest) {
+  const requestStartedAt = performance.now();
   let sessionId = "";
   let model: ModelKey = DEFAULT_MODEL;
   let requirementId: string | null = null;
@@ -122,24 +124,33 @@ export async function POST(request: NextRequest) {
       model_key: model,
       topic_id: result.plan.currentRequirementId,
       routing_reason: result.needsReplan ? "planner_v3_replan" : "planner_v3",
-      duration_ms: result.durationMs,
+      duration_ms: null,
       attempts: result.attempts,
       image_object_path: null,
       image_name: null,
       image_mime_type: null,
     });
-    await recordTurnDecision({ sessionId, userMessageId: userMessage.id, assistantMessageId: assistantMessage.id, result });
-    await recordEvent({
+    const decisionId = await recordTurnDecision({ sessionId, userMessageId: userMessage.id, assistantMessageId: assistantMessage.id, result, responseDurationMs: 0 });
+    const eventId = await recordEvent({
       kind: "response",
       session_id: sessionId,
       model_key: model,
       topic_id: requirementId,
       routing_reason: result.needsReplan ? "planner_v3_replan" : "planner_v3",
       router_latency_ms: result.timings.plannerLatencyMs + result.timings.researchLatencyMs,
-      duration_ms: result.durationMs,
+      duration_ms: 0,
       attempts: result.attempts,
       success: true,
     });
+    const responseDurationMs = Math.round(performance.now() - requestStartedAt);
+    const [messageDuration, decisionDuration, eventDuration] = await Promise.all([
+      supabase.from("study_messages").update({ duration_ms: responseDurationMs }).eq("id", assistantMessage.id),
+      supabase.from("study_turn_decisions").update({ response_latency_ms: responseDurationMs }).eq("id", decisionId),
+      supabase.from("study_events").update({ duration_ms: responseDurationMs }).eq("id", eventId),
+    ]);
+    const durationError = messageDuration.error || decisionDuration.error || eventDuration.error;
+    if (durationError) throw new Error(durationError.message);
+    assistantMessage.duration_ms = responseDurationMs;
     if (shouldResearchInBackground || result.needsReplan) {
       after(async () => {
         try { await researchAndReplan(sessionId); }
@@ -151,7 +162,7 @@ export async function POST(request: NextRequest) {
     const message = error instanceof Error ? error.message : "Response failed.";
     if (sessionId && validSessionId(sessionId)) {
       try {
-        if (userMessage) await recordEvent({ kind: "response", session_id: sessionId, model_key: model, topic_id: requirementId, routing_reason: decisionReason, router_latency_ms: 0, duration_ms: 0, attempts: 3, success: false });
+        if (userMessage) await recordEvent({ kind: "response", session_id: sessionId, model_key: model, topic_id: requirementId, routing_reason: decisionReason, router_latency_ms: 0, duration_ms: Math.round(performance.now() - requestStartedAt), attempts: 3, success: false });
       } catch { /* preserve the original model error */ }
     }
     return NextResponse.json({ error: message }, { status: 500 });
