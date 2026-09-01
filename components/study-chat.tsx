@@ -65,7 +65,7 @@ export function StudyChat() {
     const interval = window.setInterval(refresh, 2_000);
     return () => { stopped = true; window.clearInterval(interval); };
   }, [devModeEnabled, verboseReplies, sessionId]);
-  useEffect(() => { bottom.current?.scrollIntoView({ behavior: "smooth", block: "end" }); }, [messages, debugLogs, sending]);
+  useEffect(() => { bottom.current?.scrollIntoView({ behavior: "smooth", block: "end" }); }, [messages, sending]);
   useEffect(() => { if (!sending) textarea.current?.focus(); }, [sending]);
 
   async function send(event?: FormEvent) {
