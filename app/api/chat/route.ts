@@ -97,7 +97,7 @@ export async function POST(request: NextRequest) {
     let initialTimings = { plannerLatencyMs: 0, researchLatencyMs: 0 };
     let shouldResearchInBackground = false;
     if (!plan || (!plan.currentRequirementId && plan.eligibility.allowed) || (!plan.eligibility.allowed && history.length > 0)) {
-      const created = await createPlan(sessionId, [...history, userMessage], plan, plan ? "New information after the previous plan ended" : null, { deferResearch: true, plannerModel: plan ? "terra" : "luna" });
+      const created = await createPlan(sessionId, [...history, userMessage], plan, plan ? "New information after the previous plan ended" : null, { deferResearch: true, plannerModel: "terra" });
       plan = created.plan;
       initialTimings = created.timings;
       shouldResearchInBackground = true;

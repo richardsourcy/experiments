@@ -77,25 +77,57 @@ export async function GET(request: NextRequest) {
 
     for (const row of decisionsResult.data || []) {
       const snapshot = (row.context_snapshot || {}) as Record<string, unknown>;
-      const debug = (snapshot._debug || {}) as { writerSystemPrompt?: string };
-      const { _debug: _omitted, ...jitContext } = snapshot;
+      const debug = (snapshot._debug || {}) as {
+        writerSystemPrompt?: string;
+        writerMessages?: unknown[];
+        contextTokenEstimate?: number;
+        evaluatorTrace?: { ran?: boolean; triggers?: string[]; model?: string; durationMs?: number; attempts?: number; systemPrompt?: string | null; output?: unknown; error?: string | null };
+      };
       if (debug.writerSystemPrompt) logs.push({
         id: `writer-prompt-${row.id}`,
         title: `Reply prompt · plan v${row.plan_version} · ${row.model_key === "terra" ? "Terra" : "Luna"}`,
         content: debug.writerSystemPrompt,
-        createdAt: debugTimestamp(row.created_at, -2),
+        createdAt: debugTimestamp(row.created_at, -6),
         assistantMessageId: row.assistant_message_id,
       });
       logs.push({
-        id: `jit-context-${row.id}`,
-        title: `Just-in-time context · ${row.requirement_id || "complete"}`,
-        content: pretty(jitContext),
+        id: `jit-brief-${row.id}`,
+        title: `Next-question brief · ${row.requirement_id || "complete"}`,
+        content: pretty(snapshot.nextQuestionBrief || {}),
+        createdAt: debugTimestamp(row.created_at, -5),
+        assistantMessageId: row.assistant_message_id,
+      });
+      logs.push({
+        id: `facts-ledger-${row.id}`,
+        title: "Facts and clarifications supplied",
+        content: pretty(snapshot.factsLedger || {}),
+        createdAt: debugTimestamp(row.created_at, -4),
+        assistantMessageId: row.assistant_message_id,
+      });
+      if (debug.writerMessages) logs.push({
+        id: `recent-messages-${row.id}`,
+        title: `Recent conversation supplied · ${debug.writerMessages.length} message${debug.writerMessages.length === 1 ? "" : "s"}`,
+        content: pretty(debug.writerMessages),
+        createdAt: debugTimestamp(row.created_at, -3),
+        assistantMessageId: row.assistant_message_id,
+      });
+      if (debug.contextTokenEstimate) logs.push({
+        id: `context-size-${row.id}`,
+        title: `Approximate writer input · ${debug.contextTokenEstimate.toLocaleString()} tokens`,
+        content: pretty({ approximateTokens: debug.contextTokenEstimate, note: "Estimate includes the reply system prompt, both context artifacts, and recent message text. Images are not represented accurately in this estimate." }),
+        createdAt: debugTimestamp(row.created_at, -2),
+        assistantMessageId: row.assistant_message_id,
+      });
+      if (debug.evaluatorTrace?.ran) logs.push({
+        id: `evaluator-${row.id}`,
+        title: `Lightweight evaluator · Luna · ${debug.evaluatorTrace.durationMs || 0}ms`,
+        content: pretty(debug.evaluatorTrace),
         createdAt: debugTimestamp(row.created_at, -1),
         assistantMessageId: row.assistant_message_id,
       });
       logs.push({
         id: `turn-decision-${row.id}`,
-        title: `Turn decision · ${row.model_key === "terra" ? "Terra" : "Luna"}`,
+        title: `Completion decision · ${row.model_key === "terra" ? "Terra" : "Luna"}`,
         content: pretty({
           requirementId: row.requirement_id,
           proposedStatus: row.proposed_status,

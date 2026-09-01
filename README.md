@@ -25,19 +25,19 @@ The participant app deliberately contains no link to researcher metrics. Researc
 
 ## Planner flow
 
-1. Luna creates a fast structured draft plan so the first question does not wait for web research.
+1. Terra creates a fast structured draft plan so the first question does not wait for web research.
 2. After the response is sent, Terra runs one coordinated research pass covering supplier quote inputs, product edge cases, compliance, and commercial feasibility.
 3. Terra revises the plan in the background while preserving confirmed user facts and active conversation state.
-4. The current requirement, relevant facts, supporting research, and the next likely requirement are supplied just in time to the selected writer model.
-5. The writer proposes fact updates and completion in structured output.
+4. The writer receives two separate artifacts: a focused next-question brief and a trusted facts/clarifications ledger, plus only the last four messages and the latest relevant image.
+5. Automatic visible replies use Terra. The writer proposes fact updates and completion in structured output; a one-turn manual override remains available.
 6. The application applies completion only when required facts exist or the user explicitly resolves the requirement as unknown/not applicable.
-7. Material corrections trigger a fast replan followed by fresh background research.
+7. Concrete ambiguity signals can trigger a narrow Luna evaluator before Terra writes the reply. Material corrections trigger a fast replan followed by fresh background research.
 
 With a direct OpenAI key, research can use live web search. With only an OpenRouter key, the planner still runs but marks uncited findings as model knowledge.
 
 ## Local debugging
 
-On localhost, turn on **Verbose replies** to show the planner prompt and structured output, supplier-research prompt and findings, reply prompt, just-in-time context, fact updates, model choice, completion decision, and stage timings as expandable purple messages in the chat. The initial planning request also displays an animated progress bar. This trace is intentionally unavailable in production and does not attempt to expose private model chain-of-thought.
+On localhost, turn on **Verbose replies** to show the planner prompt and structured output, supplier-research prompt and findings, next-question brief, facts ledger, recent messages supplied, approximate context size, reply prompt, any conditional evaluator call, fact updates, model choice, completion decision, and stage timings as expandable purple messages in the chat. The initial planning request also displays an animated progress bar. This trace is intentionally unavailable in production and does not attempt to expose private model chain-of-thought.
 
 ## Security
 

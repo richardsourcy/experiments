@@ -71,5 +71,14 @@ export const turnOutputSchema = z.object({
   replanReason: z.string().nullable(),
 });
 
+export const evaluatorOutputSchema = z.object({
+  outcome: z.enum(["complete", "clarify", "replan"]),
+  interpretedAnswer: z.string().min(1),
+  factUpdates: z.array(factSchema).max(12),
+  missingInformation: z.array(z.string()).max(8),
+  reason: z.string().min(1),
+});
+
 export type PlanOutput = z.infer<typeof planOutputSchema>;
 export type TurnOutput = z.infer<typeof turnOutputSchema>;
+export type EvaluatorOutput = z.infer<typeof evaluatorOutputSchema>;

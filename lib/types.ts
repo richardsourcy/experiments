@@ -44,6 +44,35 @@ export type PlanRequirement = {
   status: RequirementStatus;
 };
 
+export type NextQuestionBrief = {
+  sourcingGoal: string;
+  currentTask: {
+    requirementId: string | null;
+    label: string;
+    supplierReason: string;
+    suggestedQuestion: string;
+    completionRule: string;
+    requiredFactKeys: string[];
+  } | null;
+  guidance: {
+    watchFor: string[];
+    allowedFollowUp: string;
+    doNotAskYet: string[];
+  };
+  ifResolved: {
+    requirementId: string;
+    label: string;
+    suggestedQuestion: string;
+  } | null;
+};
+
+export type FactsLedger = {
+  userConfirmedAndCorrected: SourcingFact[];
+  relevantGuidanceAndInferences: SourcingFact[];
+  explicitUnknowns: SourcingFact[];
+  relevantImageFacts: SourcingFact[];
+};
+
 export type SourcingPlan = {
   id: string;
   sessionId: string;

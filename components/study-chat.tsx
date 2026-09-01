@@ -195,7 +195,7 @@ export function StudyChat() {
             placeholder="Message Richard from Sourcy" rows={1} disabled={sending} />
           <div className="composer-actions">
             <button className="model-switch" type="button" onClick={() => setModelPickerOpen((open) => !open)} disabled={sending} aria-label="Choose the next reply model" title="Choose the next reply model">⇄</button>
-            {modelPickerOpen && <div className="model-menu"><p>Next reply model</p><button type="button" onClick={() => { setOverride("automatic"); setModelPickerOpen(false); }} className={override === "automatic" ? "selected" : ""}>Automatic (planned)</button><button type="button" onClick={() => { setOverride("luna"); setModelPickerOpen(false); }} className={override === "luna" ? "selected" : ""}>Luna</button><button type="button" onClick={() => { setOverride("terra"); setModelPickerOpen(false); }} className={override === "terra" ? "selected" : ""}>Terra</button></div>}
+            {modelPickerOpen && <div className="model-menu"><p>Next reply model</p><button type="button" onClick={() => { setOverride("automatic"); setModelPickerOpen(false); }} className={override === "automatic" ? "selected" : ""}>Automatic (Terra)</button><button type="button" onClick={() => { setOverride("luna"); setModelPickerOpen(false); }} className={override === "luna" ? "selected" : ""}>Luna</button><button type="button" onClick={() => { setOverride("terra"); setModelPickerOpen(false); }} className={override === "terra" ? "selected" : ""}>Terra</button></div>}
             <button className="send-button" type="submit" disabled={sending || (!text.trim() && !image)} aria-label="Send message">{sending ? "…" : "➤"}</button>
           </div>
         </div>
