@@ -42,6 +42,7 @@ export type PlanRequirement = {
   ownerModel: ModelKey;
   researchFindingIds: string[];
   status: RequirementStatus;
+  clarificationAttempts?: number;
 };
 
 export type NextQuestionBrief = {
@@ -53,6 +54,8 @@ export type NextQuestionBrief = {
     suggestedQuestion: string;
     completionRule: string;
     requiredFactKeys: string[];
+    clarificationAttempts: number;
+    clarificationsRemaining: number;
   } | null;
   guidance: {
     watchFor: string[];

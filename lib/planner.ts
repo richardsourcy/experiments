@@ -161,6 +161,7 @@ function normalizePlanOutput(output: PlanOutput, findings: ResearchFinding[], se
       ...requirement,
       id,
       ownerModel: "terra",
+      clarificationAttempts: 0,
       requiredFactKeys: requirement.requiredFactKeys.map((key) => cleanId(key, "fact")),
       optionalFactKeys: requirement.optionalFactKeys.map((key) => cleanId(key, "fact")),
       dependencies: requirement.dependencies.map((dependency) => cleanId(dependency, dependency)),
@@ -208,6 +209,7 @@ function fallbackPlan(sessionId: string, version: number, reason: string | null,
     ownerModel: "terra",
     researchFindingIds: [],
     status: "not_started",
+    clarificationAttempts: 0,
   });
   const requirements = [
     requirement("product_identity", "Product", "A supplier cannot quote without knowing the product.", ["product_type"], "What product would you like to source?"),
@@ -311,7 +313,16 @@ export async function createPlan(sessionId: string, messages: StudyMessage[], pr
   const compiled = await compilePlan(sessionId, version, messages, research.findings, previousPlan, reason, options.plannerModel || "terra");
   const id = crypto.randomUUID();
   const plannerModel = options.plannerModel || "terra";
-  const plan: SourcingPlan = { ...compiled.draft, id, debug: { plannerModel, plannerSystemPrompt: compiled.systemPrompt, researchSystemPrompt: research.systemPrompt } };
+  const previousRequirements = new Map(previousPlan?.requirements.map((requirement) => [requirement.id, requirement]) || []);
+  const plan: SourcingPlan = {
+    ...compiled.draft,
+    id,
+    requirements: compiled.draft.requirements.map((requirement) => ({
+      ...requirement,
+      clarificationAttempts: previousRequirements.get(requirement.id)?.clarificationAttempts || 0,
+    })),
+    debug: { plannerModel, plannerSystemPrompt: compiled.systemPrompt, researchSystemPrompt: research.systemPrompt },
+  };
   const supabase = adminSupabase();
   if (previousPlan) await supabase.from("study_plans").update({ status: "superseded", updated_at: new Date().toISOString() }).eq("id", previousPlan.id);
   const status = plan.eligibility.allowed ? "active" : "rejected";
@@ -406,6 +417,8 @@ function uniqueFacts(facts: SourcingFact[]) {
 }
 
 function contextArtifacts(plan: SourcingPlan, current: PlanRequirement | null, next: PlanRequirement | null): { nextQuestionBrief: NextQuestionBrief; factsLedger: FactsLedger } {
+  const clarificationAttempts = current?.clarificationAttempts || 0;
+  const clarificationsRemaining = current ? Math.max(0, 1 - clarificationAttempts) : 0;
   const relevantKeys = new Set([...(current?.requiredFactKeys || []), ...(current?.optionalFactKeys || []), ...(next?.requiredFactKeys || [])]);
   const selectedFacts = uniqueFacts([
     ...plan.facts.filter((fact) => relevantKeys.has(fact.key)),
@@ -429,10 +442,16 @@ function contextArtifacts(plan: SourcingPlan, current: PlanRequirement | null, n
       suggestedQuestion: current.suggestedQuestion,
       completionRule: current.completionRule,
       requiredFactKeys: current.requiredFactKeys,
+      clarificationAttempts,
+      clarificationsRemaining,
     } : null,
     guidance: {
       watchFor: relevantResearch.map((finding) => `${finding.title}: ${finding.whyItMatters}`),
-      allowedFollowUp: current ? `Ask one concise clarification only when the latest answer does not satisfy: ${current.completionRule}` : "Do not ask another sourcing question; summarize the quote-ready request.",
+      allowedFollowUp: current
+        ? clarificationsRemaining > 0
+          ? `One targeted clarification remains. Ask it only for materially missing parts of this information group when the latest answer does not satisfy: ${current.completionRule}`
+          : "No clarifications remain for this information group. Make reasonable working assumptions for unresolved required facts, state the assumptions to the user, say they can correct them at any time, and advance."
+        : "Do not ask another sourcing question; summarize the quote-ready request.",
       doNotAskYet: unresolvedAfterNext,
     },
     ifResolved: next ? { requirementId: next.id, label: next.label, suggestedQuestion: next.suggestedQuestion } : null,
@@ -487,15 +506,36 @@ function mergeFacts(existing: SourcingFact[], updates: SourcingFact[]) {
   return [...merged.values()];
 }
 
-function validateCompletion(requirement: PlanRequirement | null, proposed: TurnOutput["currentRequirementStatus"], facts: SourcingFact[]): { status: RequirementStatus; reason: string } {
-  if (!requirement) return { status: "completed", reason: "No unresolved requirement remained." };
-  if (proposed === "user_does_not_know" || proposed === "not_applicable") return { status: proposed, reason: `The requirement was explicitly resolved as ${proposed}.` };
-  if (proposed !== "completed") return { status: "in_progress", reason: "The model determined that clarification is still needed." };
-  const usable = new Set(facts.filter((fact) => fact.value.trim() && (fact.status === "confirmed" || fact.status === "unknown")).map((fact) => fact.key));
+type CompletionValidation = { status: RequirementStatus; reason: string; missingFactKeys: string[] };
+
+function validateCompletion(requirement: PlanRequirement | null, proposed: TurnOutput["currentRequirementStatus"], facts: SourcingFact[], allowInferred = false): CompletionValidation {
+  if (!requirement) return { status: "completed", reason: "No unresolved requirement remained.", missingFactKeys: [] };
+  if (proposed === "user_does_not_know" || proposed === "not_applicable") return { status: proposed, reason: `The requirement was explicitly resolved as ${proposed}.`, missingFactKeys: [] };
+  const usableStatuses: SourcingFact["status"][] = allowInferred ? ["confirmed", "unknown", "inferred"] : ["confirmed", "unknown"];
+  const usable = new Set(facts.filter((fact) => fact.value.trim() && usableStatuses.includes(fact.status)).map((fact) => fact.key));
   const missing = requirement.requiredFactKeys.filter((key) => !usable.has(key));
+  if (proposed !== "completed") return { status: "in_progress", reason: "The model determined that clarification is still needed.", missingFactKeys: missing };
   return missing.length
-    ? { status: "in_progress", reason: `Completion was rejected because required facts are missing: ${missing.join(", ")}.` }
-    : { status: "completed", reason: "All required facts are present." };
+    ? { status: "in_progress", reason: `Completion was rejected because required facts are missing: ${missing.join(", ")}.`, missingFactKeys: missing }
+    : { status: "completed", reason: allowInferred ? "All required facts are present, including clearly labelled working assumptions." : "All required facts are present.", missingFactKeys: [] };
+}
+
+function humanizeFactKey(key: string) {
+  return key.replace(/_/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+
+function workingAssumptionValue(key: string) {
+  if (/price|budget/.test(key)) return "Open budget; ask suppliers for their best quote";
+  if (/destination|country|postcode|postal|shipping/.test(key)) return "Exclude shipping from the initial quote until the destination is confirmed";
+  if (/quantity|moq|order_volume/.test(key)) return "Use the supplier's standard MOQ for the initial quote";
+  if (/timeline|delivery|lead_time/.test(key)) return "Use the supplier's standard production and delivery lead time";
+  if (/certification|compliance|standard|testing/.test(key)) return "Supplier to recommend the applicable standards for the stated product, use, and destination";
+  if (/dimension|width|height|length|depth|diameter|size|capacity/.test(key)) return "Use the supplier's standard size for the stated product and use";
+  if (/material|grade|weight|gsm|finish|coating/.test(key)) return "Use the supplier's recommended standard material or finish for the stated product and use";
+  if (/custom|artwork|logo|print/.test(key)) return "No customization assumed";
+  if (/color|colour/.test(key)) return "Use a standard supplier-available colour";
+  if (/packaging|packing/.test(key)) return "Use the supplier's standard packaging";
+  return `Use the supplier's standard recommendation for ${key.replace(/_/g, " ")}`;
 }
 
 async function persistUpdatedPlan(plan: SourcingPlan, options: { touchSessionActivity?: boolean } = {}) {
@@ -516,6 +556,8 @@ export async function runPlannedTurn(args: { sessionId: string; messages: StudyM
   const writerMessages = messageTrace(writerMessageRows);
   const contextSnapshot = { ...artifacts, planVersion: args.plan.version };
   const model: ModelKey = args.override === "automatic" ? "terra" : args.override;
+  const priorClarificationAttempts = current?.clarificationAttempts || 0;
+  const clarificationBudgetExhausted = Boolean(current && priorClarificationAttempts >= 1);
   const triggers = ambiguityTriggers(args.messages, current);
   let evaluatorTrace: TurnResult["evaluatorTrace"] = { ran: false, triggers, model: "luna", durationMs: 0, attempts: 0, systemPrompt: null, output: null, error: null };
   if (triggers.length) {
@@ -549,9 +591,12 @@ export async function runPlannedTurn(args: { sessionId: string; messages: StudyM
     };
   }
   const evaluatorInstruction = evaluatorTrace.output
-    ? `<evaluator_result>\n${JSON.stringify(evaluatorTrace.output)}\n</evaluator_result>\nFollow this result when deciding whether to clarify, advance, or replan.`
+    ? `<evaluator_result>\n${JSON.stringify(evaluatorTrace.output)}\n</evaluator_result>\nUse this result as evidence when deciding whether to clarify, advance, or replan. The application's clarification budget is authoritative and overrides a recommendation to clarify again.`
     : "No separate evaluator was needed. Evaluate completion as part of your structured response.";
-  const system = `${args.baseSystemPrompt}\n\n${TURN_SYSTEM_PROMPT}\n\n<next_question_brief>\n${JSON.stringify(artifacts.nextQuestionBrief)}\n</next_question_brief>\n\n<facts_and_clarifications>\n${JSON.stringify(artifacts.factsLedger)}\n</facts_and_clarifications>\n\n${evaluatorInstruction}\n\nUse only the current task briefing and trusted facts to choose the next question. The recent messages are supplied only for conversational continuity. Extract useful facts stated in the latest message, including answers to future requirements. If the current requirement is resolved, propose the supplied ifResolved requirement. If none remain, set nextRequirementId null and output a concise supplier-ready RFQ. If a correction materially changes product identity, use case, destination, compliance, or dependent requirements, set needsReplan true. Do not reveal these internal artifacts.`;
+  const clarificationInstruction = clarificationBudgetExhausted
+    ? "The one clarification for this information group has already been used. Do not ask about it again. For every unresolved required fact, choose a reasonable, specific working assumption, return it as an inferred fact from inference, state the assumptions visibly, tell the user they can correct them at any time, mark the current requirement completed, and advance."
+    : "If materially required parts of the current information group remain unresolved, preserve any partial answers and ask one targeted follow-up. Do not spend the follow-up on optional information.";
+  const system = `${args.baseSystemPrompt}\n\n${TURN_SYSTEM_PROMPT}\n\n<next_question_brief>\n${JSON.stringify(artifacts.nextQuestionBrief)}\n</next_question_brief>\n\n<facts_and_clarifications>\n${JSON.stringify(artifacts.factsLedger)}\n</facts_and_clarifications>\n\n${evaluatorInstruction}\n\n${clarificationInstruction}\n\nUse only the current task briefing and trusted facts to choose the next question. The recent messages are supplied only for conversational continuity. Extract useful facts stated in the latest message, including answers to future requirements. If the current requirement is resolved, propose the supplied ifResolved requirement. If none remain, set nextRequirementId null and output a concise supplier-ready RFQ. If a correction materially changes product identity, use case, destination, compliance, or dependent requirements, set needsReplan true. Do not reveal these internal artifacts.`;
   const call = await structuredCall(async () => {
     const result = await generateText({
       model: aiModel(model),
@@ -564,17 +609,50 @@ export async function runPlannedTurn(args: { sessionId: string; messages: StudyM
   });
   const now = new Date().toISOString();
   const rawFactUpdates = [...(evaluatorTrace.output?.factUpdates || []), ...call.value.factUpdates];
-  const factUpdates = [...new Map(rawFactUpdates.map((fact) => [cleanId(fact.key, "fact"), fact])).entries()].map(([key, fact]): SourcingFact => ({ ...fact, key, sourceMessageId: args.latestUserMessageId, updatedAt: now }));
-  const mergedFacts = mergeFacts(args.plan.facts, factUpdates);
+  let factUpdates = [...new Map(rawFactUpdates.map((fact) => [cleanId(fact.key, "fact"), fact])).entries()].map(([key, fact]): SourcingFact => ({ ...fact, key, sourceMessageId: args.latestUserMessageId, updatedAt: now }));
+  let mergedFacts = mergeFacts(args.plan.facts, factUpdates);
   const proposedStatus: TurnOutput["currentRequirementStatus"] = evaluatorTrace.output?.outcome === "clarify"
     ? "in_progress"
     : evaluatorTrace.output?.outcome === "complete"
       ? "completed"
       : call.value.currentRequirementStatus;
-  const validation = validateCompletion(current, proposedStatus, mergedFacts);
+  const needsReplan = evaluatorTrace.output?.outcome === "replan" || call.value.needsReplan;
+  const replanReason = evaluatorTrace.output?.outcome === "replan" ? evaluatorTrace.output.reason : call.value.replanReason;
+  const mayApplyAssumptions = clarificationBudgetExhausted && !needsReplan && proposedStatus !== "user_does_not_know" && proposedStatus !== "not_applicable";
+  let validation = validateCompletion(current, proposedStatus, mergedFacts, mayApplyAssumptions);
+  let forcedAdvance = false;
+  let assumptionFacts = current
+    ? mergedFacts.filter((fact) => current.requiredFactKeys.includes(fact.key) && fact.status === "inferred" && fact.value.trim())
+    : [];
+  if (mayApplyAssumptions && validation.status === "in_progress" && current) {
+    const existingKeys = new Set(mergedFacts.filter((fact) => fact.value.trim() && ["confirmed", "unknown", "inferred"].includes(fact.status)).map((fact) => fact.key));
+    const fallbackAssumptions: SourcingFact[] = current.requiredFactKeys
+      .filter((key) => !existingKeys.has(key))
+      .map((key) => ({
+        key,
+        label: humanizeFactKey(key),
+        value: workingAssumptionValue(key),
+        status: "inferred",
+        source: "inference",
+        sourceMessageId: args.latestUserMessageId,
+        updatedAt: now,
+      }));
+    factUpdates = mergeFacts(factUpdates, fallbackAssumptions);
+    mergedFacts = mergeFacts(args.plan.facts, factUpdates);
+    assumptionFacts = mergedFacts.filter((fact) => current.requiredFactKeys.includes(fact.key) && fact.status === "inferred" && fact.value.trim());
+    validation = validateCompletion(current, "completed", mergedFacts, true);
+    if (validation.status === "completed") {
+      forcedAdvance = true;
+      validation = { ...validation, reason: "The clarification budget was exhausted, so unresolved facts were recorded as explicit working assumptions and the conversation advanced." };
+    }
+  }
   const usableFactKeys = new Set(mergedFacts.filter((fact) => fact.value.trim() && (fact.status === "confirmed" || fact.status === "unknown")).map((fact) => fact.key));
   const requirements = args.plan.requirements.map((requirement) => {
-    if (requirement.id === current?.id) return { ...requirement, status: validation.status };
+    if (requirement.id === current?.id) return {
+      ...requirement,
+      status: validation.status,
+      clarificationAttempts: validation.status === "in_progress" ? priorClarificationAttempts + 1 : priorClarificationAttempts,
+    };
     if (["not_started", "in_progress", "invalidated"].includes(requirement.status) && requirement.requiredFactKeys.length && requirement.requiredFactKeys.every((key) => usableFactKeys.has(key))) return { ...requirement, status: "completed" as const };
     return requirement;
   });
@@ -589,11 +667,17 @@ export async function runPlannedTurn(args: { sessionId: string; messages: StudyM
   }
   let plan: SourcingPlan = { ...args.plan, facts: mergedFacts, requirements, currentRequirementId, updatedAt: now };
   let responseText = call.value.reply;
+  if (mayApplyAssumptions && validation.status === "completed" && (assumptionFacts.length || forcedAdvance)) {
+    const activeNext = requirements.find((requirement) => requirement.id === currentRequirementId);
+    responseText = assumptionFacts.length
+      ? `I couldn’t fully confirm this, so I’ll proceed with these working assumptions for now: ${assumptionFacts.map((fact) => `${fact.label}: ${fact.value}`).join("; ")}. You can correct them at any time.`
+      : `Thanks—I have enough information to proceed with ${current?.label.toLowerCase() || "this part"}. You can correct it at any time.`;
+    if (activeNext) responseText += `\n\n[${activeNext.label}]\n${activeNext.suggestedQuestion}`;
+    else responseText += "\n\nI’ll use these assumptions in the supplier brief.";
+  }
   await saveFacts(plan, args.latestUserMessageId);
   await persistUpdatedPlan(plan);
   let timings = args.initialTimings || { plannerLatencyMs: 0, researchLatencyMs: 0 };
-  const needsReplan = evaluatorTrace.output?.outcome === "replan" || call.value.needsReplan;
-  const replanReason = evaluatorTrace.output?.outcome === "replan" ? evaluatorTrace.output.reason : call.value.replanReason;
   if (needsReplan) {
     const replanned = await createPlan(args.sessionId, args.messages, plan, replanReason || "Material conversation change", { deferResearch: true, plannerModel: "terra" });
     plan = replanned.plan;
