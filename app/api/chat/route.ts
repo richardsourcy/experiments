@@ -1,12 +1,13 @@
-import { NextRequest, NextResponse } from "next/server";
+import { after, NextRequest, NextResponse } from "next/server";
 import { DEFAULT_MODEL, LEGACY_DEFAULT_TOPIC_ID, MAX_IMAGE_BYTES, UPLOAD_BUCKET } from "@/lib/config";
-import { createPlan, loadPlan, recordTurnDecision, runPlannedTurn } from "@/lib/planner";
+import { createPlan, loadPlan, recordTurnDecision, researchAndReplan, runPlannedTurn } from "@/lib/planner";
 import { adminSupabase } from "@/lib/supabase";
 import { SOURCY_SYSTEM_PROMPT } from "@/lib/system-prompt";
 import type { ModelKey, Override, StudyMessage } from "@/lib/types";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export const maxDuration = 180;
 
 const validSessionId = (value: string) => /^[a-zA-Z0-9-]{16,80}$/.test(value);
 const safeFilename = (name: string) => name.toLowerCase().replace(/[^a-z0-9._-]/g, "-").slice(-120) || "image";
@@ -94,10 +95,12 @@ export async function POST(request: NextRequest) {
     const baseSystemPrompt = process.env.NODE_ENV === "development" && customSystemPrompt ? customSystemPrompt : SOURCY_SYSTEM_PROMPT;
     let plan = await loadPlan(sessionId);
     let initialTimings = { plannerLatencyMs: 0, researchLatencyMs: 0 };
+    let shouldResearchInBackground = false;
     if (!plan || (!plan.currentRequirementId && plan.eligibility.allowed) || (!plan.eligibility.allowed && history.length > 0)) {
-      const created = await createPlan(sessionId, [...history, userMessage], plan, plan ? "New information after the previous plan ended" : null);
+      const created = await createPlan(sessionId, [...history, userMessage], plan, plan ? "New information after the previous plan ended" : null, { deferResearch: true, plannerModel: plan ? "terra" : "luna" });
       plan = created.plan;
       initialTimings = created.timings;
+      shouldResearchInBackground = true;
     }
     const result = await runPlannedTurn({
       sessionId,
@@ -137,6 +140,12 @@ export async function POST(request: NextRequest) {
       attempts: result.attempts,
       success: true,
     });
+    if (shouldResearchInBackground || result.needsReplan) {
+      after(async () => {
+        try { await researchAndReplan(sessionId); }
+        catch (error) { console.warn("[planner-v3] Background research failed:", error instanceof Error ? error.message : "Unknown research error"); }
+      });
+    }
     return NextResponse.json({ userMessage, assistantMessage, status: `${model === "luna" ? "Luna" : "Terra"} replied.` });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Response failed.";

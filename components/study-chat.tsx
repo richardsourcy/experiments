@@ -53,7 +53,7 @@ export function StudyChat() {
     const messageText = text;
     const selectedImage = image;
     setSending(true);
-    setStatus(messages.length === 0 ? "Researching the product and preparing your sourcing plan…" : "Sending…");
+    setStatus(messages.length === 0 ? "Preparing your sourcing plan…" : "Sending…");
     const data = new FormData();
     data.set("sessionId", sessionId); data.set("text", text); data.set("override", override);
     if (devModeEnabled) data.set("systemPrompt", systemPrompt);

@@ -25,12 +25,13 @@ The participant app deliberately contains no link to researcher metrics. Researc
 
 ## Planner flow
 
-1. Four research streams run in parallel: supplier quote inputs, product edge cases, compliance, and commercial feasibility.
-2. Terra compiles the findings and conversation into a validated sourcing plan.
-3. The current requirement, relevant facts, supporting research, and the next likely requirement are supplied just in time to the selected writer model.
-4. The writer proposes fact updates and completion in structured output.
-5. The application applies completion only when required facts exist or the user explicitly resolves the requirement as unknown/not applicable.
-6. Material corrections trigger a fresh research and planning pass while preserving confirmed facts.
+1. Luna creates a fast structured draft plan so the first question does not wait for web research.
+2. After the response is sent, Terra runs one coordinated research pass covering supplier quote inputs, product edge cases, compliance, and commercial feasibility.
+3. Terra revises the plan in the background while preserving confirmed user facts and active conversation state.
+4. The current requirement, relevant facts, supporting research, and the next likely requirement are supplied just in time to the selected writer model.
+5. The writer proposes fact updates and completion in structured output.
+6. The application applies completion only when required facts exist or the user explicitly resolves the requirement as unknown/not applicable.
+7. Material corrections trigger a fast replan followed by fresh background research.
 
 With a direct OpenAI key, research can use live web search. With only an OpenRouter key, the planner still runs but marks uncited findings as model knowledge.
 

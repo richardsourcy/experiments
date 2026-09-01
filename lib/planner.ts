@@ -1,8 +1,8 @@
 import { generateText, Output, stepCountIs, type ModelMessage } from "ai";
 import { DEFAULT_MODEL, MAX_ATTEMPTS, UPLOAD_BUCKET } from "./config";
 import { aiModel, hasLiveWebResearch, webResearchTool } from "./ai-provider";
-import { PLANNER_SYSTEM_PROMPT, RESEARCH_SYSTEM_PROMPT, SOURCING_PLAYBOOK, TURN_SYSTEM_PROMPT } from "./planner-prompts";
-import { planOutputSchema, researchOutputSchema, turnOutputSchema, type PlanOutput, type TurnOutput } from "./planner-schemas";
+import { ELIGIBILITY_PLAYBOOK, PLANNER_SYSTEM_PROMPT, RESEARCH_SYSTEM_PROMPT, SOURCING_PLAYBOOK, TURN_SYSTEM_PROMPT } from "./planner-prompts";
+import { combinedResearchOutputSchema, planOutputSchema, turnOutputSchema, type PlanOutput, type TurnOutput } from "./planner-schemas";
 import { adminSupabase } from "./supabase";
 import type { ModelKey, Override, PlanRequirement, ResearchFinding, RequirementStatus, SourcingFact, SourcingPlan, StudyMessage } from "./types";
 
@@ -24,8 +24,6 @@ type TurnResult = {
   timings: PlannerTimings;
 };
 
-const RESEARCH_STREAMS: Array<ResearchFinding["stream"]> = ["quote_requirements", "product_edge_cases", "compliance", "commercial_feasibility"];
-
 const streamInstructions: Record<ResearchFinding["stream"], string> = {
   quote_requirements: "Find the concrete specifications and buyer inputs manufacturers or suppliers need to prepare a useful quotation for this product.",
   product_edge_cases: "Find product variants, engineering choices, performance conditions, and easy-to-miss details that materially change feasibility, construction, price, MOQ, or lead time.",
@@ -38,6 +36,20 @@ const sleep = (milliseconds: number) => new Promise((resolve) => setTimeout(reso
 function cleanId(value: string, fallback: string) {
   const cleaned = value.toLowerCase().trim().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 64);
   return cleaned || fallback;
+}
+
+function sourceMatch(candidate: string | null, actualUrls: string[]) {
+  if (!candidate) return null;
+  try {
+    const wanted = new URL(candidate);
+    const samePage = actualUrls.find((url) => {
+      const actual = new URL(url);
+      return actual.hostname.replace(/^www\./, "") === wanted.hostname.replace(/^www\./, "")
+        && actual.pathname.replace(/\/$/, "") === wanted.pathname.replace(/\/$/, "");
+    });
+    if (samePage) return samePage;
+    return actualUrls.find((url) => new URL(url).hostname.replace(/^www\./, "") === wanted.hostname.replace(/^www\./, "")) || null;
+  } catch { return null; }
 }
 
 async function signedImageUrl(path: string): Promise<string> {
@@ -71,40 +83,43 @@ async function structuredCall<T>(run: () => Promise<T>): Promise<{ value: T; dur
   throw lastError instanceof Error ? lastError : new Error("The model could not complete this request.");
 }
 
-async function researchStream(stream: ResearchFinding["stream"], conversationMessages: ModelMessage[]): Promise<ResearchFinding[]> {
-  const system = `${RESEARCH_SYSTEM_PROMPT}\n\n${streamInstructions[stream]}\n\n${SOURCING_PLAYBOOK}\n\n${hasLiveWebResearch() ? "Use web search and cite the strongest source for every finding." : "Live web search is unavailable. Return only cautious model-knowledge findings, with null source URLs and sourceType model_knowledge."}`;
+async function runResearch(messages: StudyMessage[]) {
+  const started = performance.now();
+  const streamBrief = Object.entries(streamInstructions).map(([stream, instruction]) => `${stream}: ${instruction}`).join("\n");
+  const system = `${RESEARCH_SYSTEM_PROMPT}\n\nResearch all four streams in one coordinated pass and tag every finding with its stream:\n${streamBrief}\n\n${SOURCING_PLAYBOOK}\n\nReturn only findings that could change the quote or prevent a supplier from quoting accurately. Maximum six findings per stream. ${hasLiveWebResearch() ? "Use web search and cite the strongest source for every finding." : "Live web search is unavailable. Return only cautious model-knowledge findings, with null source URLs and sourceType model_knowledge."}`;
   const webSearch = webResearchTool();
   const call = async () => {
     const common = {
       model: aiModel("terra"),
       system,
-      messages: conversationMessages,
-      output: Output.object({ schema: researchOutputSchema }),
+      messages: await modelMessages(messages),
+      output: Output.object({ schema: combinedResearchOutputSchema }),
       maxRetries: 0,
     } as const;
     const result = webSearch
       ? await generateText({ ...common, tools: { web_search: webSearch }, stopWhen: stepCountIs(5) })
       : await generateText(common);
-    const sourceUrls = new Set((result.sources || []).flatMap((source) => source.sourceType === "url" ? [source.url] : []));
+    const sourceUrls = (result.sources || []).flatMap((source) => source.sourceType === "url" ? [source.url] : []);
     return result.output.findings.map((finding) => {
       if (!hasLiveWebResearch()) return { ...finding, sourceUrl: null, sourceType: "model_knowledge" as const };
-      if (finding.sourceUrl && sourceUrls.has(finding.sourceUrl)) return finding;
+      const verifiedUrl = sourceMatch(finding.sourceUrl, sourceUrls);
+      if (verifiedUrl) return { ...finding, sourceUrl: verifiedUrl };
       return { ...finding, sourceUrl: null, sourceType: "model_knowledge" as const, confidence: finding.confidence === "high" ? "medium" as const : finding.confidence };
     });
   };
   try {
     const { value } = await structuredCall(call);
-    return value.map((finding, index) => ({ ...finding, id: `${stream}_${index + 1}`, stream }));
-  } catch {
-    return [];
+    const counts = new Map<ResearchFinding["stream"], number>();
+    const findings = value.map((finding): ResearchFinding => {
+      const count = (counts.get(finding.stream) || 0) + 1;
+      counts.set(finding.stream, count);
+      return { ...finding, id: `${finding.stream}_${count}` };
+    });
+    return { findings, durationMs: Math.round(performance.now() - started) };
+  } catch (error) {
+    console.warn("[planner-v3] Research pass failed:", error instanceof Error ? error.message : "Unknown research error");
+    return { findings: [], durationMs: Math.round(performance.now() - started) };
   }
-}
-
-async function runResearch(messages: StudyMessage[]) {
-  const started = performance.now();
-  const conversationMessages = await modelMessages(messages);
-  const results = await Promise.all(RESEARCH_STREAMS.map((stream) => researchStream(stream, conversationMessages)));
-  return { findings: results.flat(), durationMs: Math.round(performance.now() - started) };
 }
 
 function normalizePlanOutput(output: PlanOutput, findings: ResearchFinding[], sessionId: string, version: number, reason: string | null): Omit<SourcingPlan, "id"> {
@@ -192,13 +207,13 @@ function fallbackPlan(sessionId: string, version: number, reason: string | null,
   };
 }
 
-async function compilePlan(sessionId: string, version: number, messages: StudyMessage[], findings: ResearchFinding[], previousPlan: SourcingPlan | null, reason: string | null) {
-  const system = `${PLANNER_SYSTEM_PROMPT}\n\n${SOURCING_PLAYBOOK}\n\nResearch findings (IDs are stable and may be referenced by requirements):\n${JSON.stringify(findings)}\n\nPrevious plan and confirmed state, if this is a replan:\n${previousPlan ? JSON.stringify(previousPlan) : "None"}\n\nCreate the shortest quote-ready plan. Preserve confirmed facts from the previous plan unless the conversation corrects them. A user declining or not knowing an answer can resolve a requirement. Essential requirements come first; optional requirements should normally be omitted. Use research finding IDs exactly as supplied.`;
+async function compilePlan(sessionId: string, version: number, messages: StudyMessage[], findings: ResearchFinding[], previousPlan: SourcingPlan | null, reason: string | null, plannerModel: ModelKey = "terra") {
+  const system = `${PLANNER_SYSTEM_PROMPT}\n\n${SOURCING_PLAYBOOK}\n\n${ELIGIBILITY_PLAYBOOK}\n\nResearch findings (IDs are stable and may be referenced by requirements):\n${JSON.stringify(findings)}\n\nPrevious plan and confirmed state, if this is a replan:\n${previousPlan ? JSON.stringify(previousPlan) : "None"}\n\nCreate the shortest quote-ready plan. Preserve confirmed facts from the previous plan unless the conversation corrects them. A user declining or not knowing an answer can resolve a requirement. Essential requirements come first; optional requirements should normally be omitted. Use research finding IDs exactly as supplied.`;
   const started = performance.now();
   try {
     const { value, durationMs } = await structuredCall(async () => {
       const result = await generateText({
-        model: aiModel("terra"),
+        model: aiModel(plannerModel),
         system,
         messages: await modelMessages(messages),
         output: Output.object({ schema: planOutputSchema }),
@@ -207,7 +222,8 @@ async function compilePlan(sessionId: string, version: number, messages: StudyMe
       return result.output;
     });
     return { draft: normalizePlanOutput(value, findings, sessionId, version, reason), durationMs };
-  } catch {
+  } catch (error) {
+    console.warn("[planner-v3] Plan compilation fell back:", error instanceof Error ? error.message : "Unknown planner error");
     return { draft: fallbackPlan(sessionId, version, reason, findings), durationMs: Math.round(performance.now() - started) };
   }
 }
@@ -255,10 +271,14 @@ export async function loadPlan(sessionId: string): Promise<SourcingPlan | null> 
   return data?.plan as SourcingPlan | null;
 }
 
-export async function createPlan(sessionId: string, messages: StudyMessage[], previousPlan: SourcingPlan | null = null, reason: string | null = null): Promise<{ plan: SourcingPlan; timings: PlannerTimings }> {
+export async function createPlan(sessionId: string, messages: StudyMessage[], previousPlan: SourcingPlan | null = null, reason: string | null = null, options: { deferResearch?: boolean; researchFindings?: ResearchFinding[]; researchLatencyMs?: number; plannerModel?: ModelKey; touchSessionActivity?: boolean } = {}): Promise<{ plan: SourcingPlan; timings: PlannerTimings }> {
   const version = (previousPlan?.version || 0) + 1;
-  const research = await runResearch(messages);
-  const compiled = await compilePlan(sessionId, version, messages, research.findings, previousPlan, reason);
+  const research = options.researchFindings
+    ? { findings: options.researchFindings, durationMs: options.researchLatencyMs || 0 }
+    : options.deferResearch
+      ? { findings: [], durationMs: 0 }
+      : await runResearch(messages);
+  const compiled = await compilePlan(sessionId, version, messages, research.findings, previousPlan, reason, options.plannerModel || "terra");
   const id = crypto.randomUUID();
   const plan: SourcingPlan = { ...compiled.draft, id };
   const supabase = adminSupabase();
@@ -277,9 +297,37 @@ export async function createPlan(sessionId: string, messages: StudyMessage[], pr
   });
   if (error) throw new Error(error.message);
   await Promise.all([saveFacts(plan), saveResearch(plan)]);
-  const { error: sessionError } = await supabase.from("study_sessions").update({ current_plan_id: id, plan_version: version, active_requirement_id: plan.currentRequirementId, updated_at: new Date().toISOString() }).eq("id", sessionId);
+  const sessionUpdate: Record<string, unknown> = { current_plan_id: id, plan_version: version, active_requirement_id: plan.currentRequirementId };
+  if (options.touchSessionActivity !== false) sessionUpdate.updated_at = new Date().toISOString();
+  const { error: sessionError } = await supabase.from("study_sessions").update(sessionUpdate).eq("id", sessionId);
   if (sessionError) throw new Error(sessionError.message);
   return { plan, timings: { plannerLatencyMs: compiled.durationMs, researchLatencyMs: research.durationMs } };
+}
+
+export async function researchAndReplan(sessionId: string) {
+  const startingPlan = await loadPlan(sessionId);
+  if (!startingPlan || !startingPlan.eligibility.allowed) return;
+  const supabase = adminSupabase();
+  const { data: initialRows, error: initialError } = await supabase.from("study_messages").select("*").eq("session_id", sessionId).order("ordinal");
+  if (initialError) throw new Error(initialError.message);
+  const research = await runResearch((initialRows || []) as StudyMessage[]);
+  if (!research.findings.length) return;
+  const latestPlan = await loadPlan(sessionId);
+  if (!latestPlan || latestPlan.version !== startingPlan.version) return;
+  const { data: latestRows, error: latestError } = await supabase.from("study_messages").select("*").eq("session_id", sessionId).order("ordinal");
+  if (latestError) throw new Error(latestError.message);
+  const replanned = await createPlan(sessionId, (latestRows || []) as StudyMessage[], latestPlan, "Background supplier research", { researchFindings: research.findings, researchLatencyMs: research.durationMs, touchSessionActivity: false });
+  await supabase.from("study_events").insert({
+    kind: "plan_research",
+    session_id: sessionId,
+    model_key: "terra",
+    topic_id: replanned.plan.currentRequirementId,
+    routing_reason: "planner_v3_background_research",
+    router_latency_ms: research.durationMs + replanned.timings.plannerLatencyMs,
+    duration_ms: 0,
+    attempts: 1,
+    success: true,
+  });
 }
 
 function relevantContext(plan: SourcingPlan, current: PlanRequirement | null, next: PlanRequirement | null) {
@@ -375,7 +423,7 @@ export async function runPlannedTurn(args: { sessionId: string; messages: StudyM
   await persistUpdatedPlan(plan);
   let timings = args.initialTimings || { plannerLatencyMs: 0, researchLatencyMs: 0 };
   if (call.value.needsReplan) {
-    const replanned = await createPlan(args.sessionId, args.messages, plan, call.value.replanReason || "Material conversation change");
+    const replanned = await createPlan(args.sessionId, args.messages, plan, call.value.replanReason || "Material conversation change", { deferResearch: true });
     plan = replanned.plan;
     timings = { plannerLatencyMs: timings.plannerLatencyMs + replanned.timings.plannerLatencyMs, researchLatencyMs: timings.researchLatencyMs + replanned.timings.researchLatencyMs };
     const replannedRequirement = plan.requirements.find((requirement) => requirement.id === plan.currentRequirementId);

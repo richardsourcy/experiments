@@ -6,7 +6,7 @@ export const researchFindingSchema = z.object({
   whyItMatters: z.string().min(1),
   priority: z.enum(["essential", "quote_affecting", "optional"]),
   sourceLabel: z.string().min(1),
-  sourceUrl: z.string().url().nullable(),
+  sourceUrl: z.string().nullable(),
   sourceType: z.enum(["primary", "manufacturer", "supplier", "secondary", "model_knowledge"]),
   confidence: z.enum(["high", "medium", "low"]),
 });
@@ -14,6 +14,13 @@ export const researchFindingSchema = z.object({
 export const researchOutputSchema = z.object({
   productInterpretation: z.string(),
   findings: z.array(researchFindingSchema).max(12),
+});
+
+export const combinedResearchOutputSchema = z.object({
+  productInterpretation: z.string(),
+  findings: z.array(researchFindingSchema.extend({
+    stream: z.enum(["quote_requirements", "product_edge_cases", "compliance", "commercial_feasibility"]),
+  })).max(24),
 });
 
 const factSchema = z.object({
