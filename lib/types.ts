@@ -55,6 +55,11 @@ export type SourcingPlan = {
   research: ResearchFinding[];
   currentRequirementId: string | null;
   replanReason: string | null;
+  debug?: {
+    plannerModel: ModelKey;
+    plannerSystemPrompt: string;
+    researchSystemPrompt: string | null;
+  };
   createdAt: string;
   updatedAt: string;
 };

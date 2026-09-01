@@ -5,8 +5,10 @@ import { SOURCY_SYSTEM_PROMPT } from "@/lib/system-prompt";
 import type { Override, StudyMessage } from "@/lib/types";
 
 type DisplayMessage = StudyMessage & { image_url?: string; pending?: boolean };
+type DebugLog = { id: string; title: string; content: string; createdAt: string };
 const SESSION_KEY = "sourcy-routing-study-session";
 const DEV_PROMPT_KEY = "sourcy-planner-study-dev-system-prompt-v3";
+const VERBOSE_KEY = "sourcy-planner-study-verbose-v1";
 
 function createSessionId() {
   return crypto.randomUUID().replaceAll("-", "");
@@ -24,6 +26,9 @@ export function StudyChat() {
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [devModeEnabled, setDevModeEnabled] = useState(false);
   const [devPromptOpen, setDevPromptOpen] = useState(false);
+  const [verboseReplies, setVerboseReplies] = useState(false);
+  const [debugLogs, setDebugLogs] = useState<DebugLog[]>([]);
+  const [initialPlanning, setInitialPlanning] = useState(false);
   const [systemPrompt, setSystemPrompt] = useState(SOURCY_SYSTEM_PROMPT);
   const [image, setImage] = useState<File | null>(null);
   const [status, setStatus] = useState("Ready.");
@@ -43,8 +48,24 @@ export function StudyChat() {
     setDevModeEnabled(window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1");
     const savedPrompt = window.localStorage.getItem(DEV_PROMPT_KEY);
     if (savedPrompt) setSystemPrompt(savedPrompt);
+    setVerboseReplies(window.localStorage.getItem(VERBOSE_KEY) === "true");
   }, []);
-  useEffect(() => { bottom.current?.scrollIntoView({ behavior: "smooth", block: "end" }); }, [messages, sending]);
+  useEffect(() => {
+    if (!devModeEnabled || !verboseReplies || !sessionId) return;
+    let stopped = false;
+    const refresh = async () => {
+      try {
+        const response = await fetch(`/api/debug?sessionId=${encodeURIComponent(sessionId)}`, { cache: "no-store" });
+        if (!response.ok) return;
+        const data = await response.json();
+        if (!stopped) setDebugLogs(data.logs || []);
+      } catch { /* The visible chat remains usable when the optional trace is unavailable. */ }
+    };
+    void refresh();
+    const interval = window.setInterval(refresh, 2_000);
+    return () => { stopped = true; window.clearInterval(interval); };
+  }, [devModeEnabled, verboseReplies, sessionId]);
+  useEffect(() => { bottom.current?.scrollIntoView({ behavior: "smooth", block: "end" }); }, [messages, debugLogs, sending]);
   useEffect(() => { if (!sending) textarea.current?.focus(); }, [sending]);
 
   async function send(event?: FormEvent) {
@@ -52,8 +73,10 @@ export function StudyChat() {
     if (sending || !sessionId || (!text.trim() && !image)) return;
     const messageText = text;
     const selectedImage = image;
+    const isInitialPlan = messages.length === 0;
     setSending(true);
-    setStatus(messages.length === 0 ? "Preparing your sourcing plan…" : "Sending…");
+    setInitialPlanning(isInitialPlan);
+    setStatus(isInitialPlan ? "Preparing your sourcing plan…" : "Sending…");
     const data = new FormData();
     data.set("sessionId", sessionId); data.set("text", text); data.set("override", override);
     if (devModeEnabled) data.set("systemPrompt", systemPrompt);
@@ -82,14 +105,22 @@ export function StudyChat() {
       setText(messageText);
       setImage(selectedImage);
       setStatus(error instanceof DOMException && error.name === "AbortError" ? "The response took too long. Your message is ready to send again." : error instanceof Error ? error.message : "Response failed.");
-    } finally { setSending(false); }
+    } finally { setSending(false); setInitialPlanning(false); }
   }
 
   function newChat() {
     const next = createSessionId();
     window.localStorage.setItem(SESSION_KEY, next);
-    setSessionId(next); setMessages([]); setText(""); setImage(null); setOverride("automatic"); setStatus("New study conversation started.");
+    setSessionId(next); setMessages([]); setDebugLogs([]); setInitialPlanning(false); setText(""); setImage(null); setOverride("automatic"); setStatus("New study conversation started.");
     textarea.current?.focus();
+  }
+
+  function toggleVerboseReplies() {
+    setVerboseReplies((current) => {
+      const next = !current;
+      window.localStorage.setItem(VERBOSE_KEY, String(next));
+      return next;
+    });
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
@@ -126,6 +157,7 @@ export function StudyChat() {
         <div className="chat-person"><span className="avatar">R</span><span><strong>Richard from Sourcy</strong><small>{sending ? "typing…" : "ready to chat"}</small></span></div>
         <div className="chat-actions">
           {devModeEnabled && <button className="dev-mode" type="button" onClick={() => setDevPromptOpen((open) => !open)} disabled={sending} aria-expanded={devPromptOpen}>Dev mode</button>}
+          {devModeEnabled && <button className={`verbose-toggle${verboseReplies ? " active" : ""}`} type="button" onClick={toggleVerboseReplies} aria-pressed={verboseReplies}>Verbose replies</button>}
           <button className="new-chat" type="button" onClick={newChat} disabled={sending}>New chat</button>
         </div>
       </header>
@@ -144,7 +176,11 @@ export function StudyChat() {
             {message.role === "assistant" && <small className="response-meta">{modelLabel(message.model_key)} · {((message.duration_ms || 0) / 1000).toFixed(2)}s · {message.attempts || 1} attempt{message.attempts === 1 ? "" : "s"}</small>}
           </div>
         </article>)}
-        {sending && <article className="message-row assistant"><div className="message-bubble typing"><span></span><span></span><span></span></div></article>}
+        {verboseReplies && debugLogs.map((log) => <article className="message-row assistant debug-log" key={log.id}>
+          <div className="message-bubble debug-bubble"><details><summary>{log.title}</summary><pre>{log.content}</pre></details></div>
+        </article>)}
+        {sending && initialPlanning && <article className="message-row assistant"><div className="message-bubble planning-progress"><strong>Preparing sourcing plan</strong><div className="planning-track"><span /></div><small>Building the first structured plan. Supplier research can continue in the background.</small></div></article>}
+        {sending && !initialPlanning && <article className="message-row assistant"><div className="message-bubble typing"><span></span><span></span><span></span></div></article>}
         <div ref={bottom} />
       </div>
       <form className="composer" onSubmit={send}>

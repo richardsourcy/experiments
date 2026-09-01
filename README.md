@@ -35,6 +35,10 @@ The participant app deliberately contains no link to researcher metrics. Researc
 
 With a direct OpenAI key, research can use live web search. With only an OpenRouter key, the planner still runs but marks uncited findings as model knowledge.
 
+## Local debugging
+
+On localhost, turn on **Verbose replies** to show the planner prompt and structured output, supplier-research prompt and findings, reply prompt, just-in-time context, fact updates, model choice, completion decision, and stage timings as expandable purple messages in the chat. The initial planning request also displays an animated progress bar. This trace is intentionally unavailable in production and does not attempt to expose private model chain-of-thought.
+
 ## Security
 
 The app uses only a Supabase service-role key on the server. Keep it, the OpenAI key, and the Gemini key out of chat, source control, and browser-accessible environment variables. Rotate any privileged key that has been exposed.

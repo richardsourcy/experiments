@@ -21,6 +21,7 @@ type TurnResult = {
   replanReason: string | null;
   factUpdates: SourcingFact[];
   contextSnapshot: Record<string, unknown>;
+  writerSystemPrompt: string;
   timings: PlannerTimings;
 };
 
@@ -115,10 +116,10 @@ async function runResearch(messages: StudyMessage[]) {
       counts.set(finding.stream, count);
       return { ...finding, id: `${finding.stream}_${count}` };
     });
-    return { findings, durationMs: Math.round(performance.now() - started) };
+    return { findings, durationMs: Math.round(performance.now() - started), systemPrompt: system };
   } catch (error) {
     console.warn("[planner-v3] Research pass failed:", error instanceof Error ? error.message : "Unknown research error");
-    return { findings: [], durationMs: Math.round(performance.now() - started) };
+    return { findings: [], durationMs: Math.round(performance.now() - started), systemPrompt: system };
   }
 }
 
@@ -208,7 +209,8 @@ function fallbackPlan(sessionId: string, version: number, reason: string | null,
 }
 
 async function compilePlan(sessionId: string, version: number, messages: StudyMessage[], findings: ResearchFinding[], previousPlan: SourcingPlan | null, reason: string | null, plannerModel: ModelKey = "terra") {
-  const system = `${PLANNER_SYSTEM_PROMPT}\n\n${SOURCING_PLAYBOOK}\n\n${ELIGIBILITY_PLAYBOOK}\n\nResearch findings (IDs are stable and may be referenced by requirements):\n${JSON.stringify(findings)}\n\nPrevious plan and confirmed state, if this is a replan:\n${previousPlan ? JSON.stringify(previousPlan) : "None"}\n\nCreate the shortest quote-ready plan. Preserve confirmed facts from the previous plan unless the conversation corrects them. A user declining or not knowing an answer can resolve a requirement. Essential requirements come first; optional requirements should normally be omitted. Use research finding IDs exactly as supplied.`;
+  const previousPlanForPrompt = previousPlan ? { ...previousPlan, debug: undefined } : null;
+  const system = `${PLANNER_SYSTEM_PROMPT}\n\n${SOURCING_PLAYBOOK}\n\n${ELIGIBILITY_PLAYBOOK}\n\nResearch findings (IDs are stable and may be referenced by requirements):\n${JSON.stringify(findings)}\n\nPrevious plan and confirmed state, if this is a replan:\n${previousPlanForPrompt ? JSON.stringify(previousPlanForPrompt) : "None"}\n\nCreate the shortest quote-ready plan. Preserve confirmed facts from the previous plan unless the conversation corrects them. A user declining or not knowing an answer can resolve a requirement. Essential requirements come first; optional requirements should normally be omitted. Use research finding IDs exactly as supplied.`;
   const started = performance.now();
   try {
     const { value, durationMs } = await structuredCall(async () => {
@@ -221,10 +223,10 @@ async function compilePlan(sessionId: string, version: number, messages: StudyMe
       });
       return result.output;
     });
-    return { draft: normalizePlanOutput(value, findings, sessionId, version, reason), durationMs };
+    return { draft: normalizePlanOutput(value, findings, sessionId, version, reason), durationMs, systemPrompt: system };
   } catch (error) {
     console.warn("[planner-v3] Plan compilation fell back:", error instanceof Error ? error.message : "Unknown planner error");
-    return { draft: fallbackPlan(sessionId, version, reason, findings), durationMs: Math.round(performance.now() - started) };
+    return { draft: fallbackPlan(sessionId, version, reason, findings), durationMs: Math.round(performance.now() - started), systemPrompt: system };
   }
 }
 
@@ -271,16 +273,17 @@ export async function loadPlan(sessionId: string): Promise<SourcingPlan | null> 
   return data?.plan as SourcingPlan | null;
 }
 
-export async function createPlan(sessionId: string, messages: StudyMessage[], previousPlan: SourcingPlan | null = null, reason: string | null = null, options: { deferResearch?: boolean; researchFindings?: ResearchFinding[]; researchLatencyMs?: number; plannerModel?: ModelKey; touchSessionActivity?: boolean } = {}): Promise<{ plan: SourcingPlan; timings: PlannerTimings }> {
+export async function createPlan(sessionId: string, messages: StudyMessage[], previousPlan: SourcingPlan | null = null, reason: string | null = null, options: { deferResearch?: boolean; researchFindings?: ResearchFinding[]; researchLatencyMs?: number; researchSystemPrompt?: string | null; plannerModel?: ModelKey; touchSessionActivity?: boolean } = {}): Promise<{ plan: SourcingPlan; timings: PlannerTimings }> {
   const version = (previousPlan?.version || 0) + 1;
   const research = options.researchFindings
-    ? { findings: options.researchFindings, durationMs: options.researchLatencyMs || 0 }
-    : options.deferResearch
-      ? { findings: [], durationMs: 0 }
+      ? { findings: options.researchFindings, durationMs: options.researchLatencyMs || 0, systemPrompt: options.researchSystemPrompt || null }
+      : options.deferResearch
+      ? { findings: [], durationMs: 0, systemPrompt: null }
       : await runResearch(messages);
   const compiled = await compilePlan(sessionId, version, messages, research.findings, previousPlan, reason, options.plannerModel || "terra");
   const id = crypto.randomUUID();
-  const plan: SourcingPlan = { ...compiled.draft, id };
+  const plannerModel = options.plannerModel || "terra";
+  const plan: SourcingPlan = { ...compiled.draft, id, debug: { plannerModel, plannerSystemPrompt: compiled.systemPrompt, researchSystemPrompt: research.systemPrompt } };
   const supabase = adminSupabase();
   if (previousPlan) await supabase.from("study_plans").update({ status: "superseded", updated_at: new Date().toISOString() }).eq("id", previousPlan.id);
   const status = plan.eligibility.allowed ? "active" : "rejected";
@@ -316,7 +319,7 @@ export async function researchAndReplan(sessionId: string) {
   if (!latestPlan || latestPlan.version !== startingPlan.version) return;
   const { data: latestRows, error: latestError } = await supabase.from("study_messages").select("*").eq("session_id", sessionId).order("ordinal");
   if (latestError) throw new Error(latestError.message);
-  const replanned = await createPlan(sessionId, (latestRows || []) as StudyMessage[], latestPlan, "Background supplier research", { researchFindings: research.findings, researchLatencyMs: research.durationMs, touchSessionActivity: false });
+  const replanned = await createPlan(sessionId, (latestRows || []) as StudyMessage[], latestPlan, "Background supplier research", { researchFindings: research.findings, researchLatencyMs: research.durationMs, researchSystemPrompt: research.systemPrompt, touchSessionActivity: false });
   await supabase.from("study_events").insert({
     kind: "plan_research",
     session_id: sessionId,
@@ -384,6 +387,7 @@ export async function runPlannedTurn(args: { sessionId: string; messages: StudyM
       replanReason: null,
       factUpdates: [],
       contextSnapshot,
+      writerSystemPrompt: args.baseSystemPrompt,
       timings: args.initialTimings || { plannerLatencyMs: 0, researchLatencyMs: 0 },
     };
   }
@@ -443,6 +447,7 @@ export async function runPlannedTurn(args: { sessionId: string; messages: StudyM
     replanReason: call.value.replanReason,
     factUpdates,
     contextSnapshot,
+    writerSystemPrompt: system,
     timings,
   };
 }
@@ -462,7 +467,7 @@ export async function recordTurnDecision(args: { sessionId: string; userMessageI
     decision_reason: result.decisionReason,
     needs_replan: result.needsReplan,
     replan_reason: result.replanReason,
-    context_snapshot: result.contextSnapshot,
+    context_snapshot: { ...result.contextSnapshot, _debug: { writerSystemPrompt: result.writerSystemPrompt } },
     fact_updates: result.factUpdates,
     planner_latency_ms: result.timings.plannerLatencyMs,
     research_latency_ms: result.timings.researchLatencyMs,
