@@ -1,11 +1,11 @@
 "use client";
 
-import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
+import { FormEvent, Fragment, KeyboardEvent, useEffect, useRef, useState } from "react";
 import { SOURCY_SYSTEM_PROMPT } from "@/lib/system-prompt";
 import type { Override, StudyMessage } from "@/lib/types";
 
 type DisplayMessage = StudyMessage & { image_url?: string; pending?: boolean };
-type DebugLog = { id: string; title: string; content: string; createdAt: string };
+type DebugLog = { id: string; title: string; content: string; createdAt: string; assistantMessageId: string | null };
 const SESSION_KEY = "sourcy-routing-study-session";
 const DEV_PROMPT_KEY = "sourcy-planner-study-dev-system-prompt-v3";
 const VERBOSE_KEY = "sourcy-planner-study-verbose-v1";
@@ -168,17 +168,19 @@ export function StudyChat() {
       </section>}
       <div className="message-area" aria-live="polite">
         {messages.length === 0 && <div className="empty-chat">This is your conversation with <strong>Richard from Sourcy</strong>. Tell us what you&apos;d like to source to get started.</div>}
-        {messages.map((message) => <article className={`message-row ${message.role}`} key={message.id}>
-          <div className="message-bubble">
-            {message.content && <p>{message.content}</p>}
-            {message.image_url && <img src={message.image_url} alt={message.image_name || "Uploaded image"} />}
-            {message.role === "user" && message.pending && <small className="user-meta">Sending…</small>}
-            {message.role === "assistant" && <small className="response-meta">{modelLabel(message.model_key)} · {((message.duration_ms || 0) / 1000).toFixed(2)}s · {message.attempts || 1} attempt{message.attempts === 1 ? "" : "s"}</small>}
-          </div>
-        </article>)}
-        {verboseReplies && debugLogs.map((log) => <article className="message-row assistant debug-log" key={log.id}>
-          <div className="message-bubble debug-bubble"><details><summary>{log.title}</summary><pre>{log.content}</pre></details></div>
-        </article>)}
+        {messages.map((message) => <Fragment key={message.id}>
+          <article className={`message-row ${message.role}`}>
+            <div className="message-bubble">
+              {message.content && <p>{message.content}</p>}
+              {message.image_url && <img src={message.image_url} alt={message.image_name || "Uploaded image"} />}
+              {message.role === "user" && message.pending && <small className="user-meta">Sending…</small>}
+              {message.role === "assistant" && <small className="response-meta">{modelLabel(message.model_key)} · {((message.duration_ms || 0) / 1000).toFixed(2)}s · {message.attempts || 1} attempt{message.attempts === 1 ? "" : "s"}</small>}
+            </div>
+          </article>
+          {verboseReplies && message.role === "assistant" && debugLogs.filter((log) => log.assistantMessageId === message.id).map((log) => <article className="message-row assistant debug-log" key={log.id}>
+            <div className="message-bubble debug-bubble"><details><summary>{log.title}</summary><pre>{log.content}</pre></details></div>
+          </article>)}
+        </Fragment>)}
         {sending && initialPlanning && <article className="message-row assistant"><div className="message-bubble planning-progress"><strong>Preparing sourcing plan</strong><div className="planning-track"><span /></div><small>Building the first structured plan. Supplier research can continue in the background.</small></div></article>}
         {sending && !initialPlanning && <article className="message-row assistant"><div className="message-bubble typing"><span></span><span></span><span></span></div></article>}
         <div ref={bottom} />
