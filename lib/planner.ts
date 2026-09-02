@@ -240,7 +240,7 @@ function fallbackPlan(sessionId: string, version: number, reason: string | null,
 
 async function compilePlan(sessionId: string, version: number, messages: StudyMessage[], findings: ResearchFinding[], previousPlan: SourcingPlan | null, reason: string | null, plannerModel: ModelKey = "terra") {
   const previousPlanForPrompt = previousPlan ? { ...previousPlan, debug: undefined } : null;
-  const system = `${PLANNER_SYSTEM_PROMPT}\n\n${SOURCING_PLAYBOOK}\n\n${ELIGIBILITY_PLAYBOOK}\n\nResearch findings (IDs are stable and may be referenced by requirements):\n${JSON.stringify(findings)}\n\nPrevious plan and confirmed state, if this is a replan:\n${previousPlanForPrompt ? JSON.stringify(previousPlanForPrompt) : "None"}\n\nCreate the shortest quote-ready plan. Preserve confirmed facts from the previous plan unless the conversation corrects them. A user declining or not knowing an answer can resolve a requirement. Essential requirements come first; optional requirements should normally be omitted. Use research finding IDs exactly as supplied.`;
+  const system = `${PLANNER_SYSTEM_PROMPT}\n\n${SOURCING_PLAYBOOK}\n\n${ELIGIBILITY_PLAYBOOK}\n\nResearch findings (IDs are stable and may be referenced by requirements):\n${JSON.stringify(findings)}\n\nPrevious plan and confirmed state, if this is a replan:\n${previousPlanForPrompt ? JSON.stringify(previousPlanForPrompt) : "None"}\n\nCreate a quote-ready plan made of short, low-cognitive-load steps. Do not reduce the number of requirements by combining independent decisions. Preserve confirmed facts from the previous plan unless the conversation corrects them. A user declining or not knowing an answer can resolve a requirement. Essential requirements come first; optional requirements should normally be omitted. Use research finding IDs exactly as supplied.`;
   const started = performance.now();
   try {
     const { value, durationMs } = await structuredCall(async () => {
@@ -538,6 +538,14 @@ function workingAssumptionValue(key: string) {
   return `Use the supplier's standard recommendation for ${key.replace(/_/g, " ")}`;
 }
 
+function acknowledgementBeforeQuestion(reply: string) {
+  const questionIndex = reply.indexOf("?");
+  if (questionIndex < 0) return reply.trim();
+  const sentenceEnd = Math.max(reply.lastIndexOf(".", questionIndex), reply.lastIndexOf("!", questionIndex));
+  if (sentenceEnd < 0) return "";
+  return reply.slice(0, sentenceEnd + 1).trim().replace(/\s*\[[^\]]+\]\s*$/, "");
+}
+
 async function persistUpdatedPlan(plan: SourcingPlan, options: { touchSessionActivity?: boolean } = {}) {
   const { error } = await adminSupabase().from("study_plans").update({ plan, current_requirement_id: plan.currentRequirementId, status: plan.currentRequirementId ? "active" : "complete", updated_at: plan.updatedAt }).eq("id", plan.id);
   if (error) throw new Error(error.message);
@@ -683,7 +691,10 @@ export async function runPlannedTurn(args: { sessionId: string; messages: StudyM
     plan = replanned.plan;
     timings = { plannerLatencyMs: timings.plannerLatencyMs + replanned.timings.plannerLatencyMs, researchLatencyMs: timings.researchLatencyMs + replanned.timings.researchLatencyMs };
     const replannedRequirement = plan.requirements.find((requirement) => requirement.id === plan.currentRequirementId);
-    if (replannedRequirement) responseText = `${responseText.trim()}\n\n[${replannedRequirement.label}]\n${replannedRequirement.suggestedQuestion}`;
+    if (replannedRequirement) {
+      const acknowledgement = acknowledgementBeforeQuestion(responseText);
+      responseText = `${acknowledgement ? `${acknowledgement}\n\n` : ""}[${replannedRequirement.label}]\n${replannedRequirement.suggestedQuestion}`;
+    }
   }
   return {
     text: responseText,
