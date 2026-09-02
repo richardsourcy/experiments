@@ -127,14 +127,15 @@ export async function POST(request: NextRequest) {
     model = result.model;
     requirementId = result.requirementId;
     decisionReason = result.decisionReason;
+    const responseRoutingReason = result.servedFromPlan ? "planner_v3_fast_path" : result.needsReplan ? "planner_v3_replan" : "planner_v3";
     const assistantMessage = await appendMessage({
       session_id: sessionId,
       ordinal: history.length + 2,
       role: "assistant",
       content: result.text,
-      model_key: model,
+      model_key: result.servedFromPlan ? null : model,
       topic_id: result.plan.currentRequirementId,
-      routing_reason: result.needsReplan ? "planner_v3_replan" : "planner_v3",
+      routing_reason: responseRoutingReason,
       duration_ms: null,
       attempts: result.attempts,
       image_object_path: null,
@@ -145,9 +146,9 @@ export async function POST(request: NextRequest) {
     const eventId = await recordEvent({
       kind: "response",
       session_id: sessionId,
-      model_key: model,
+      model_key: result.servedFromPlan ? null : model,
       topic_id: requirementId,
-      routing_reason: result.needsReplan ? "planner_v3_replan" : "planner_v3",
+      routing_reason: responseRoutingReason,
       router_latency_ms: result.timings.plannerLatencyMs + result.timings.researchLatencyMs,
       duration_ms: 0,
       attempts: result.attempts,
@@ -204,7 +205,7 @@ export async function POST(request: NextRequest) {
         }
       });
     }
-    return NextResponse.json({ userMessage, assistantMessage, status: `${model === "luna" ? "Luna" : "Terra"} replied.` });
+    return NextResponse.json({ userMessage, assistantMessage, status: result.servedFromPlan ? "Next planned question ready." : `${model === "luna" ? "Luna" : "Terra"} replied.` });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Response failed.";
     if (sessionId && validSessionId(sessionId)) {

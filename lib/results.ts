@@ -13,6 +13,7 @@ type MessageRow = {
   content: string;
   model_key: ModelKey | null;
   topic_id: string | null;
+  routing_reason: string | null;
   duration_ms: number | null;
   perceived_duration_ms?: number | null;
   attempts: number | null;
@@ -66,7 +67,7 @@ export async function studyResults(): Promise<{ rows: ResultRow[]; transitions: 
 
   const events = (data || []) as EventRow[];
   const rows = (["luna", "terra"] as ModelKey[]).flatMap((modelKey) => {
-    const values = events.filter((event) => event.model_key === modelKey);
+    const values = events.filter((event) => event.model_key === modelKey && event.routing_reason !== "planner_v3_fast_path");
     if (!values.length) return [];
     const durations = values.flatMap((event) => (event.success && event.duration_ms !== null ? [event.duration_ms] : []));
     return [{
