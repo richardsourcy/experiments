@@ -5,6 +5,9 @@ export const researchFindingSchema = z.object({
   detail: z.string().min(1),
   whyItMatters: z.string().min(1),
   priority: z.enum(["essential", "quote_affecting", "optional"]),
+  applicability: z.enum(["applicable", "conditional", "not_applicable"]),
+  applicabilityReason: z.string().min(1).max(300),
+  triggerConditions: z.array(z.string().min(1).max(160)).max(5),
   sourceLabel: z.string().min(1),
   sourceUrl: z.string().nullable(),
   sourceType: z.enum(["primary", "manufacturer", "supplier", "secondary", "model_knowledge"]),
@@ -24,6 +27,16 @@ export const combinedResearchOutputSchema = z.object({
   findings: z.array(researchFindingSchema.extend({
     stream: z.enum(["quote_requirements", "product_edge_cases", "compliance", "commercial_feasibility"]),
   })).max(24),
+});
+
+export const questionAuditOutputSchema = z.object({
+  groups: z.array(z.object({
+    sourceRequirementIds: z.array(z.string().min(1)).min(1).max(6),
+    canonicalConceptId: z.string().min(1).max(80).regex(/^[a-z0-9]+(?:_[a-z0-9]+)*$/),
+    disposition: z.enum(["ask_buyer", "defer_until_context", "remove"]),
+    buyerQuestion: z.string().min(1).max(180).nullable(),
+    reason: z.string().min(1).max(300),
+  })).max(18),
 });
 
 const factSchema = z.object({
@@ -47,7 +60,7 @@ const requirementSchema = z.object({
   suggestedQuestion: z.string().min(1).max(180).describe("One concise natural question about one decision axis; never a checklist of independent attributes."),
   ownerModel: z.enum(["luna", "terra"]),
   researchFindingIds: z.array(z.string()),
-  status: z.enum(["not_started", "in_progress", "completed", "user_does_not_know", "not_applicable", "invalidated"]),
+  status: z.enum(["not_started", "in_progress", "deferred", "completed", "user_does_not_know", "not_applicable", "invalidated"]),
 });
 
 export const planOutputSchema = z.object({
@@ -85,3 +98,4 @@ export const evaluatorOutputSchema = z.object({
 export type PlanOutput = z.infer<typeof planOutputSchema>;
 export type TurnOutput = z.infer<typeof turnOutputSchema>;
 export type EvaluatorOutput = z.infer<typeof evaluatorOutputSchema>;
+export type QuestionAuditOutput = z.infer<typeof questionAuditOutputSchema>;

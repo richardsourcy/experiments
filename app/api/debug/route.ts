@@ -73,6 +73,22 @@ export async function GET(request: NextRequest) {
         createdAt: debugTimestamp(row.created_at, 3),
         assistantMessageId,
       });
+      if (plan.debug?.questionAudit) {
+        logs.push({
+          id: `question-audit-prompt-${row.id}`,
+          title: `Question audit prompt · v${row.version} · Terra`,
+          content: plan.debug.questionAudit.systemPrompt,
+          createdAt: debugTimestamp(row.created_at, 4),
+          assistantMessageId,
+        });
+        logs.push({
+          id: `question-audit-output-${row.id}`,
+          title: `Question audit output · v${row.version} · ${plan.debug.questionAudit.durationMs}ms`,
+          content: pretty(plan.debug.questionAudit.groups),
+          createdAt: debugTimestamp(row.created_at, 5),
+          assistantMessageId,
+        });
+      }
     }
 
     for (const row of decisionsResult.data || []) {

@@ -1,8 +1,8 @@
 import { generateText, Output, stepCountIs, type ModelMessage } from "ai";
 import { MAX_ATTEMPTS, UPLOAD_BUCKET } from "./config";
 import { aiModel, hasLiveWebResearch, webResearchTool } from "./ai-provider";
-import { ELIGIBILITY_PLAYBOOK, EVALUATOR_SYSTEM_PROMPT, PLANNER_SYSTEM_PROMPT, RESEARCH_SYSTEM_PROMPT, SOURCING_PLAYBOOK, TURN_SYSTEM_PROMPT } from "./planner-prompts";
-import { combinedResearchOutputSchema, evaluatorOutputSchema, planOutputSchema, turnOutputSchema, type EvaluatorOutput, type PlanOutput, type TurnOutput } from "./planner-schemas";
+import { ELIGIBILITY_PLAYBOOK, EVALUATOR_SYSTEM_PROMPT, PLANNER_SYSTEM_PROMPT, QUESTION_AUDIT_SYSTEM_PROMPT, RESEARCH_SYSTEM_PROMPT, SOURCING_PLAYBOOK, TURN_SYSTEM_PROMPT } from "./planner-prompts";
+import { combinedResearchOutputSchema, evaluatorOutputSchema, planOutputSchema, questionAuditOutputSchema, turnOutputSchema, type EvaluatorOutput, type PlanOutput, type QuestionAuditOutput, type TurnOutput } from "./planner-schemas";
 import { adminSupabase } from "./supabase";
 import type { FactsLedger, ModelKey, NextQuestionBrief, Override, PlanRequirement, ResearchFinding, RequirementStatus, SourcingFact, SourcingPlan, StudyMessage } from "./types";
 
@@ -180,6 +180,13 @@ function baselineRequirement(id: string, label: string, supplierReason: string, 
   };
 }
 
+function isGeneralComplianceRequirement(requirement: PlanRequirement) {
+  const text = cleanId(`${requirement.id}_${requirement.label}_${requirement.requiredFactKeys.join("_")}`, "");
+  const broadCheckpoint = /(?:^|_)(?:compliance|compliance_preference|compliance_requirements|certification_requirements|certifications_and_compliance)(?:_|$)/.test(text);
+  const nicheException = /antimicrobial|antiviral|public_health|food_contact|healthcare|importer|duty|tax|claim/.test(text);
+  return broadCheckpoint && !nicheException;
+}
+
 function ensureBaselineCoverage(requirements: PlanRequirement[]) {
   const covered = (pattern: RegExp) => requirements.some((requirement) => pattern.test(`${requirement.id} ${requirement.label} ${requirement.requiredFactKeys.join(" ")}`));
   const additions: PlanRequirement[] = [];
@@ -190,30 +197,32 @@ function ensureBaselineCoverage(requirements: PlanRequirement[]) {
   if (!covered(/quantity|order_volume|volume|moq/i)) additions.push(baselineRequirement("quantity", "Quantity", "Quantity and its unit determine MOQ and pricing.", "quantity", "What quantity do you need?"));
   if (!covered(/timeline|delivery_date|lead_time|deadline/i)) additions.push(baselineRequirement("timeline", "Timeline", "The required delivery date determines production and freight feasibility.", "timeline", "When do you need the order delivered?"));
   if (!covered(/destination|postcode|postal|ship_to|delivery_location/i)) additions.push(baselineRequirement("destination", "Destination", "Destination is needed for freight and destination-specific compliance.", "destination", "Where should the order be delivered?"));
-  if (!covered(/compliance|certification|standard|testing/i)) additions.push(baselineRequirement("compliance", "Certifications and compliance", "Suppliers need to know whether specific certification or testing is required.", "compliance_preference", "Do you require specific certifications, or should suppliers recommend the relevant standards?"));
-  return [...requirements, ...additions];
+  if (!requirements.some(isGeneralComplianceRequirement)) additions.push(baselineRequirement("compliance", "Certifications and compliance", "Suppliers need to know whether specific certification or testing is required.", "compliance_preference", "Do you require any specific certifications or compliance documents for this product?"));
+  return [...requirements, ...additions].map((requirement) => isGeneralComplianceRequirement(requirement)
+    ? { ...requirement, priority: "essential" as const }
+    : requirement);
 }
 
 function ensureResearchCoverage(draft: Omit<SourcingPlan, "id">, findings: ResearchFinding[]) {
-  const facts = new Set(draft.facts.filter((fact) => fact.value.trim()).map((fact) => fact.key));
-  const planned = new Set(draft.requirements.flatMap((requirement) => requirement.requiredFactKeys));
+  const facts = new Set(draft.facts.filter((fact) => fact.value.trim()).map((fact) => factConcept(fact.key)));
+  const planned = new Set(draft.requirements.flatMap((requirement) => requirement.requiredFactKeys.map(factConcept)));
   const usedIds = new Set(draft.requirements.map((requirement) => requirement.id));
   const additions: PlanRequirement[] = [];
-  for (const finding of findings.filter((candidate) => candidate.priority === "essential")) {
+  for (const finding of findings.filter((candidate) => candidate.priority !== "optional" && candidate.applicability !== "not_applicable")) {
     const requiredKeys = [...new Set((finding.requiredFactKeys || []).map((key) => cleanId(key, "fact")))];
-    const missingKeys = requiredKeys.filter((key) => !facts.has(key) && !planned.has(key));
+    const missingKeys = requiredKeys.filter((key) => !facts.has(factConcept(key)) && !planned.has(factConcept(key)));
     if (!missingKeys.length) continue;
     let id = cleanId(finding.decisionAxis || finding.title, missingKeys[0]);
     let suffix = 2;
     while (usedIds.has(id)) id = `${cleanId(finding.decisionAxis || finding.title, missingKeys[0])}_${suffix++}`;
     usedIds.add(id);
-    missingKeys.forEach((key) => planned.add(key));
+    missingKeys.forEach((key) => planned.add(factConcept(key)));
     additions.push({
       id,
       label: finding.decisionAxis || finding.title,
       rationale: finding.whyItMatters,
       supplierReason: finding.whyItMatters,
-      priority: "essential",
+      priority: finding.priority,
       requiredFactKeys: missingKeys,
       optionalFactKeys: [],
       completionRule: `The required facts (${missingKeys.join(", ")}) are confirmed, explicitly unknown, supplier-recommended, or not applicable.`,
@@ -508,7 +517,7 @@ const backgroundPlanningJobs = new Map<string, { controller: AbortController; pr
 
 function structuralResearchFingerprint(plan: SourcingPlan) {
   return plan.facts
-    .filter((fact) => ["intended_use", "destination_country"].includes(factConcept(fact.key)) || /product|type|identity|category/.test(fact.key))
+    .filter((fact) => ["intended_use", "destination_country", "product_format"].includes(factConcept(fact.key)) || /product|type|identity|category|format|variant|subtype/.test(fact.key))
     .map((fact) => `${factConcept(fact.key)}=${fact.value.trim().toLowerCase()}`)
     .sort()
     .join("|");
@@ -520,10 +529,166 @@ function mergeResearchFindings(existing: ResearchFinding[], updates: ResearchFin
   return [...merged.values()];
 }
 
+function questionAuditFingerprint(plan: Pick<SourcingPlan, "requirements" | "facts">) {
+  const requirements = plan.requirements.map((requirement) => ({
+      id: requirement.id,
+      label: requirement.label,
+      requiredFactKeys: requirement.requiredFactKeys.map(factConcept).sort(),
+      suggestedQuestion: requirement.suggestedQuestion,
+    }));
+  const context = plan.facts
+    .filter((fact) => fact.status !== "unknown" && (["intended_use", "destination_country", "product_format"].includes(factConcept(fact.key)) || /product|type|identity|category|format|variant|subtype/.test(fact.key)))
+    .map((fact) => `${factConcept(fact.key)}=${fact.value.trim().toLowerCase()}`)
+    .sort();
+  return JSON.stringify({ requirements, context });
+}
+
+function hasProductSpecificAuditContext(plan: SourcingPlan) {
+  const unresolved = plan.requirements.filter((requirement) => !["completed", "user_does_not_know", "not_applicable"].includes(requirement.status));
+  const requirementText = (requirement: PlanRequirement) => cleanId(`${requirement.id}_${requirement.label}_${requirement.requiredFactKeys.join("_")}`, "");
+  const productFoundation = /(?:^|_)(?:product_(?:identity|category|type|format|variant|subtype)|(?:tissue|item|goods?)_(?:type|format|variant|subtype))(?:_|$)/;
+  const useFoundation = /(?:^|_)(?:intended_use|use_case|product_use)(?:_|$)/;
+  if (unresolved.some((requirement) => productFoundation.test(requirementText(requirement)) || useFoundation.test(requirementText(requirement)))) return false;
+  const usableFacts = plan.facts.filter((fact) => fact.status !== "unknown" && fact.value.trim());
+  const hasProduct = usableFacts.some((fact) => ["product_format"].includes(factConcept(fact.key)) || /product|type|identity|category|format|variant|subtype/.test(fact.key));
+  const hasUse = usableFacts.some((fact) => factConcept(fact.key) === "intended_use");
+  return hasProduct && hasUse;
+}
+
+async function runQuestionAudit(plan: SourcingPlan, messages: StudyMessage[], abortSignal?: AbortSignal) {
+  const candidates = plan.requirements.filter((requirement) => !["completed", "user_does_not_know", "not_applicable"].includes(requirement.status)).map((requirement) => ({
+    id: requirement.id,
+    label: requirement.label,
+    priority: requirement.priority,
+    status: requirement.status,
+    requiredFactKeys: requirement.requiredFactKeys,
+    suggestedQuestion: requirement.suggestedQuestion,
+    supplierReason: requirement.supplierReason,
+  }));
+  const facts = uniqueFacts(plan.facts).map(({ key, label, value, status, source }) => ({ key, label, value, status, source }));
+  const research = plan.research.map(({ id, stream, title, detail, whyItMatters, priority, applicability, applicabilityReason, triggerConditions, decisionAxis, requiredFactKeys }) => ({
+    id, stream, title, detail, whyItMatters, priority, applicability: applicability || "applicable", applicabilityReason: applicabilityReason || "Legacy finding; judge against current context.", triggerConditions: triggerConditions || [], decisionAxis, requiredFactKeys,
+  }));
+  const system = `${QUESTION_AUDIT_SYSTEM_PROMPT}\n\n<request_context>\n${JSON.stringify({ productSummary: plan.productSummary, facts, research, candidates })}\n</request_context>`;
+  const call = await structuredCall(async () => {
+    const result = await generateText({
+      model: aiModel("terra"),
+      system,
+      messages: await modelMessages(messages.slice(-6)),
+      output: Output.object({ schema: questionAuditOutputSchema }),
+      maxRetries: 0,
+      abortSignal,
+    });
+    return result.output;
+  });
+  return { ...call, systemPrompt: system };
+}
+
+function applyQuestionAudit(plan: SourcingPlan, audit: QuestionAuditOutput, metadata: { systemPrompt: string; durationMs: number; attempts: number; inputFingerprint: string }): SourcingPlan {
+  const terminal = new Set<RequirementStatus>(["completed", "user_does_not_know", "not_applicable"]);
+  const byId = new Map(plan.requirements.map((requirement) => [requirement.id, requirement]));
+  const replacements = new Map<string, PlanRequirement>();
+  const removed = new Set<string>();
+  const processed = new Set<string>();
+  const now = new Date().toISOString();
+
+  for (const group of audit.groups) {
+    const grouped = [...new Set(group.sourceRequirementIds)].flatMap((id) => byId.get(id) ? [byId.get(id)!] : []);
+    if (!grouped.length || grouped.some((requirement) => processed.has(requirement.id))) continue;
+    grouped.forEach((requirement) => processed.add(requirement.id));
+    const protectedRequirement = grouped.find((requirement) => requirement.id === plan.currentRequirementId || terminal.has(requirement.status))
+      || grouped.find(isGeneralComplianceRequirement);
+    const base = protectedRequirement || grouped[0];
+    const researchFindingIds = [...new Set(grouped.flatMap((requirement) => requirement.researchFindingIds))];
+
+    if (protectedRequirement) {
+      replacements.set(base.id, { ...base, researchFindingIds });
+      grouped.filter((requirement) => requirement.id !== base.id).forEach((requirement) => removed.add(requirement.id));
+      continue;
+    }
+
+    if (group.disposition === "ask_buyer" || group.disposition === "defer_until_context") {
+      const requiredFactKeys = [...new Set(grouped.flatMap((requirement) => requirement.requiredFactKeys))].slice(0, 3);
+      replacements.set(base.id, {
+        ...base,
+        requiredFactKeys,
+        status: group.disposition === "defer_until_context" ? "deferred" : base.status === "deferred" ? "not_started" : base.status,
+        suggestedQuestion: group.disposition === "ask_buyer" ? group.buyerQuestion || base.suggestedQuestion : base.suggestedQuestion,
+        researchFindingIds,
+      });
+      grouped.filter((requirement) => requirement.id !== base.id).forEach((requirement) => removed.add(requirement.id));
+      continue;
+    }
+
+    grouped.forEach((requirement) => removed.add(requirement.id));
+  }
+
+  const requirements = plan.requirements.flatMap((requirement) => removed.has(requirement.id)
+    ? []
+    : [replacements.get(requirement.id) || requirement]);
+  const reconciled = reconcileRequirementState(requirements, plan.facts);
+  const audited: SourcingPlan = {
+    ...plan,
+    requirements: reconciled.requirements,
+    currentRequirementId: reconciled.currentRequirementId,
+    updatedAt: now,
+  };
+  const outputFingerprint = questionAuditFingerprint(audited);
+  audited.debug = {
+    ...(audited.debug || { plannerModel: "terra", plannerSystemPrompt: "", researchSystemPrompt: null }),
+    questionAudit: {
+      model: "terra",
+      systemPrompt: metadata.systemPrompt,
+      inputFingerprint: metadata.inputFingerprint,
+      outputFingerprint,
+      durationMs: metadata.durationMs,
+      attempts: metadata.attempts,
+      groups: audit.groups,
+    },
+  };
+  return audited;
+}
+
+async function auditCurrentQuestionPlan(sessionId: string, abortSignal?: AbortSignal) {
+  let base = await loadPlan(sessionId);
+  if (!base || !base.eligibility.allowed) return base;
+  if (!hasProductSpecificAuditContext(base)) return base;
+  const inputFingerprint = questionAuditFingerprint(base);
+  if (base.debug?.questionAudit && [base.debug.questionAudit.inputFingerprint, base.debug.questionAudit.outputFingerprint].includes(inputFingerprint)) return base;
+  const { data, error } = await adminSupabase().from("study_messages").select("*").eq("session_id", sessionId).order("ordinal");
+  if (error) throw new Error(error.message);
+  const audit = await runQuestionAudit(base, (data || []) as StudyMessage[], abortSignal);
+  if (abortSignal?.aborted) throw new DOMException("Background planning was superseded.", "AbortError");
+  let latest = await loadPlan(sessionId);
+  if (!latest) return null;
+  if (questionAuditFingerprint(latest) !== inputFingerprint) return latest;
+  let audited = applyQuestionAudit(latest, audit.value, { ...audit, inputFingerprint });
+  if (!(await persistBackgroundPlan(audited, latest.updatedAt))) {
+    latest = await loadPlan(sessionId);
+    if (!latest || questionAuditFingerprint(latest) !== inputFingerprint) return latest;
+    audited = applyQuestionAudit(latest, audit.value, { ...audit, inputFingerprint });
+    if (!(await persistBackgroundPlan(audited, latest.updatedAt))) return await loadPlan(sessionId);
+  }
+  await saveFacts(audited);
+  await adminSupabase().from("study_events").insert({
+    kind: "plan_question_audit",
+    session_id: sessionId,
+    model_key: "terra",
+    topic_id: audited.currentRequirementId,
+    routing_reason: "planner_v3_background_question_audit",
+    router_latency_ms: audit.durationMs,
+    duration_ms: 0,
+    attempts: audit.attempts,
+    success: true,
+  });
+  return audited;
+}
+
 async function performResearchAndReplan(sessionId: string, reason: string, stage: string, streams: ResearchStream[], abortSignal: AbortSignal, force = false) {
   const backgroundStartedAtMs = Date.now();
   const startingPlan = await loadPlan(sessionId);
   if (!startingPlan || !startingPlan.eligibility.allowed) return;
+  if (stage === "product_requirements" && !hasProductSpecificAuditContext(startingPlan)) return;
   const startingFingerprint = structuralResearchFingerprint(startingPlan);
   if (!force && startingPlan.debug?.researchStages?.includes(stage)) return;
   const supabase = adminSupabase();
@@ -543,13 +708,13 @@ async function performResearchAndReplan(sessionId: string, reason: string, stage
   const { data: latestRows, error: latestError } = await supabase.from("study_messages").select("*").eq("session_id", sessionId).order("ordinal");
   if (latestError) throw new Error(latestError.message);
   const combinedResearch = mergeResearchFindings(latestPlan.research || [], research.findings);
-  const unmatchedEssential: ResearchFinding[] = [];
+  const unmatchedCandidates: ResearchFinding[] = [];
   for (const finding of research.findings) {
     const requiredKeys = finding.requiredFactKeys || [];
     const covered = requiredKeys.length > 0 && requiredKeys.every((key) => latestPlan.facts.some((fact) => factSatisfies(key, fact)) || latestPlan.requirements.some((requirement) => requirement.requiredFactKeys.some((plannedKey) => factConcept(plannedKey) === factConcept(key))));
-    if (finding.priority === "essential" && !covered) unmatchedEssential.push(finding);
+    if (finding.priority !== "optional" && finding.applicability !== "not_applicable" && !covered) unmatchedCandidates.push(finding);
   }
-  if (!unmatchedEssential.length) {
+  if (!unmatchedCandidates.length) {
     const enrich = (base: SourcingPlan): SourcingPlan => ({
       ...base,
       research: mergeResearchFindings(base.research || [], research.findings),
@@ -588,7 +753,7 @@ async function performResearchAndReplan(sessionId: string, reason: string, stage
     const prepare = async (base: SourcingPlan): Promise<SourcingPlan> => {
       const latestFacts = mergeFacts(base.facts, await loadStoredFacts(sessionId));
       const existingConcepts = new Set(base.requirements.flatMap((requirement) => requirement.requiredFactKeys.map(factConcept)));
-      const additions: PlanRequirement[] = research.findings.filter((finding) => finding.priority === "essential").flatMap((finding) => {
+      const additions: PlanRequirement[] = research.findings.filter((finding) => finding.priority !== "optional" && finding.applicability !== "not_applicable").flatMap((finding) => {
         const missingKeys = (finding.requiredFactKeys || []).filter((key) => !latestFacts.some((fact) => factSatisfies(key, fact)) && !existingConcepts.has(factConcept(key)));
         if (!missingKeys.length) return [];
         missingKeys.forEach((key) => existingConcepts.add(factConcept(key)));
@@ -614,7 +779,7 @@ async function performResearchAndReplan(sessionId: string, reason: string, stage
         ? [...base.requirements.slice(0, currentIndex + 1), ...additions, ...base.requirements.slice(currentIndex + 1)]
         : [...additions, ...base.requirements];
       const reconciled = reconcileRequirementState(requirementsWithResearch, latestFacts);
-      return {
+      const candidate: SourcingPlan = {
         ...base,
         facts: latestFacts,
         research: mergeResearchFindings(base.research || [], research.findings),
@@ -633,6 +798,15 @@ async function performResearchAndReplan(sessionId: string, reason: string, stage
         } : base.debug,
         updatedAt: new Date().toISOString(),
       };
+      const inputFingerprint = questionAuditFingerprint(candidate);
+      try {
+        const audit = await runQuestionAudit(candidate, (latestRows || []) as StudyMessage[], abortSignal);
+        return applyQuestionAudit(candidate, audit.value, { ...audit, inputFingerprint });
+      } catch (error) {
+        if (abortSignal.aborted) throw error;
+        console.warn("[planner-v3] Research-question audit failed open:", error instanceof Error ? error.message : "Unknown question-audit error");
+        return candidate;
+      }
     };
     let basePlan = latestPlan;
     let preparedPlan = await prepare(basePlan);
@@ -657,7 +831,7 @@ async function performResearchAndReplan(sessionId: string, reason: string, stage
     });
     return;
   }
-  const replanReason = `${reason}: supplier research found ${unmatchedEssential.length} uncovered essential requirement${unmatchedEssential.length === 1 ? "" : "s"}`;
+  const replanReason = `${reason}: supplier research found ${unmatchedCandidates.length} uncovered essential or quote-affecting requirement${unmatchedCandidates.length === 1 ? "" : "s"}`;
   const replanned = await createPlan(sessionId, (latestRows || []) as StudyMessage[], latestPlan, replanReason, {
     researchFindings: combinedResearch,
     researchLatencyMs: research.durationMs,
@@ -670,11 +844,12 @@ async function performResearchAndReplan(sessionId: string, reason: string, stage
     abortSignal,
     completedResearchStage: stage,
   });
+  const auditedPlan = await auditCurrentQuestionPlan(sessionId, abortSignal) || replanned.plan;
   await supabase.from("study_events").insert({
     kind: "plan_research",
     session_id: sessionId,
     model_key: "terra",
-    topic_id: replanned.plan.currentRequirementId,
+    topic_id: auditedPlan.currentRequirementId,
     routing_reason: "planner_v3_background_research",
     router_latency_ms: research.durationMs + replanned.timings.plannerLatencyMs,
     duration_ms: 0,
@@ -692,7 +867,14 @@ export async function researchAndReplan(sessionId: string, reason = "Background 
   const controller = new AbortController();
   const stage = options.stage || "product_requirements";
   const streams = options.streams || ["quote_requirements", "product_edge_cases"];
-  const promise = performResearchAndReplan(sessionId, reason, stage, streams, controller.signal, Boolean(options.force));
+  const promise = (async () => {
+    try { await auditCurrentQuestionPlan(sessionId, controller.signal); }
+    catch (error) {
+      if (controller.signal.aborted) throw error;
+      console.warn("[planner-v3] Question audit failed open:", error instanceof Error ? error.message : "Unknown question-audit error");
+    }
+    await performResearchAndReplan(sessionId, reason, stage, streams, controller.signal, Boolean(options.force));
+  })();
   backgroundPlanningJobs.set(sessionId, { controller, promise });
   try {
     await promise;
@@ -792,6 +974,7 @@ function mergeFacts(existing: SourcingFact[], updates: SourcingFact[]) {
 
 function factConcept(key: string) {
   const normalized = cleanId(key, key);
+  if (/antimicrobial|anti_microbial|antiviral|anti_viral|germ_(?:protection|claim)|public_health_claim|disease_(?:protection|claim)|bacteria_(?:protection|claim)|virus_(?:protection|claim)/.test(normalized)) return "special_claims_antimicrobial";
   if (/ply/.test(normalized)) return "ply_count";
   if (/basis_weight|paper_weight|gsm/.test(normalized)) return "basis_weight";
   if (/fiber|fibre|pulp|material/.test(normalized)) return "material";
@@ -855,6 +1038,27 @@ function validateCompletion(requirement: PlanRequirement | null, proposed: TurnO
 
 function humanizeFactKey(key: string) {
   return key.replace(/_/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+
+function extractQuantityUnit(...values: Array<string | null | undefined>) {
+  const text = values.filter(Boolean).join(" ").toLowerCase();
+  const normalize = (raw: string) => {
+    const unit = raw.toLowerCase().replace(/\s+/g, " ");
+    if (/^box/.test(unit)) return "boxes";
+    if (/^pack/.test(unit)) return "packs";
+    if (/^(?:piece|pc)/.test(unit)) return "pieces";
+    if (/^unit/.test(unit)) return "units";
+    if (/^roll/.test(unit)) return "rolls";
+    if (/^carton/.test(unit)) return "cartons";
+    if (/^case/.test(unit)) return "cases";
+    if (/^bag/.test(unit)) return "bags";
+    if (/^pallet/.test(unit)) return "pallets";
+    if (/^(?:kilogram|kg)/.test(unit)) return "kg";
+    if (/^(?:metric ton|tonne)/.test(unit)) return "tonnes";
+    return "tons";
+  };
+  const units = new Set([...text.matchAll(/\b(box(?:es)?|packs?|pieces?|pcs?|units?|rolls?|cartons?|cases?|bags?|pallets?|kilograms?|kgs?|metric\s+tons?|tonnes?|tons?)\b/gi)].map((match) => normalize(match[1])));
+  return units.size === 1 ? [...units][0] : null;
 }
 
 function workingAssumptionValue(key: string) {
@@ -931,8 +1135,9 @@ export async function runPlannedTurn(args: { sessionId: string; messages: StudyM
   const isCurrentRequirementResume = triggers.includes("resume_current_requirement");
   const shouldRunEvaluator = triggers.some((trigger) => !["post_completion_message", "continue_after_completion", "resume_current_requirement"].includes(trigger));
   const latestUserMessage = [...args.messages].reverse().find((message) => message.role === "user");
+  const latestAssistantMessage = [...args.messages].reverse().find((message) => message.role === "assistant");
   const latestText = latestUserMessage?.content.trim() || "";
-  const explicitUncertainty = /\b(?:don['’]?t know|do not know|not sure|no preference|you decide|up to you|ask (?:the )?suppliers?|supplier (?:can|should|to) (?:decide|recommend|confirm))\b/i.test(latestText);
+  const explicitUncertainty = /\b(?:don['’]?t know|do not know|not sure|no preference|you decide|you tell me|up to you|(?:what|which|can you|could you|would you) (?:do you )?(?:recommend|suggest)|ask (?:the )?suppliers?|supplier (?:can|should|to) (?:decide|recommend|confirm))\b/i.test(latestText);
   const directSingleFactAnswer = Boolean(
     current
     && next
@@ -948,10 +1153,13 @@ export async function runPlannedTurn(args: { sessionId: string; messages: StudyM
   );
   if (directSingleFactAnswer && current && next) {
     const now = new Date().toISOString();
+    const inheritedQuantityUnit = factConcept(current.requiredFactKeys[0]) === "order_quantity"
+      ? extractQuantityUnit(latestText) || extractQuantityUnit(latestAssistantMessage?.content) || extractQuantityUnit(current.suggestedQuestion)
+      : null;
     const factUpdate: SourcingFact = {
       key: current.requiredFactKeys[0],
       label: humanizeFactKey(current.requiredFactKeys[0]),
-      value: latestText,
+      value: inheritedQuantityUnit && !extractQuantityUnit(latestText) ? `${latestText} ${inheritedQuantityUnit}` : latestText,
       status: "confirmed",
       source: "user",
       sourceMessageId: args.latestUserMessageId,
@@ -1100,6 +1308,26 @@ export async function runPlannedTurn(args: { sessionId: string; messages: StudyM
   const now = new Date().toISOString();
   const rawFactUpdates = [...(evaluatorTrace.output?.factUpdates || []), ...call.value.factUpdates];
   let factUpdates = [...new Map(rawFactUpdates.map((fact) => [cleanId(fact.key, "fact"), fact])).entries()].map(([key, fact]): SourcingFact => ({ ...fact, key, sourceMessageId: args.latestUserMessageId, updatedAt: now }));
+  const quantityFact = factUpdates.find((fact) => factConcept(fact.key) === "order_quantity" && fact.value.trim());
+  const existingQuantityUnit = factUpdates.find((fact) => /^(?:order_)?quantity_unit$/.test(cleanId(fact.key, fact.key)) && fact.value.trim());
+  if (quantityFact && !existingQuantityUnit) {
+    const inheritedQuantityUnit = extractQuantityUnit(quantityFact.value)
+      || extractQuantityUnit(latestText)
+      || extractQuantityUnit(latestAssistantMessage?.content)
+      || extractQuantityUnit(current?.suggestedQuestion);
+    if (inheritedQuantityUnit) {
+      if (!extractQuantityUnit(quantityFact.value)) quantityFact.value = `${quantityFact.value} ${inheritedQuantityUnit}`;
+      factUpdates.push({
+        key: "quantity_unit",
+        label: "Quantity Unit",
+        value: inheritedQuantityUnit,
+        status: "confirmed",
+        source: "user",
+        sourceMessageId: args.latestUserMessageId,
+        updatedAt: now,
+      });
+    }
+  }
   let mergedFacts = mergeFacts(args.plan.facts, factUpdates);
   let proposedStatus: TurnOutput["currentRequirementStatus"] = evaluatorTrace.output?.outcome === "clarify"
     ? "in_progress"
@@ -1109,7 +1337,7 @@ export async function runPlannedTurn(args: { sessionId: string; messages: StudyM
   const requestedReplan = evaluatorTrace.output?.outcome === "replan" || call.value.needsReplan;
   const replanReason = evaluatorTrace.output?.outcome === "replan" ? evaluatorTrace.output.reason : call.value.replanReason;
   const preserveExisting = triggers.includes("preserve_existing_facts");
-  const structuralFactKey = /^(?:product_type|product_identity|use_case|destination(?:_|$)|country(?:_|$)|postcode(?:_|$)|postal(?:_|$)|compliance(?:_|$)|certification(?:_|$))/i;
+  const structuralFactKey = /^(?:product_type|product_identity|product_category|product_format|product_variant|product_subtype|tissue_format|intended_use|use_case|destination(?:_|$)|country(?:_|$)|postcode(?:_|$)|postal(?:_|$)|compliance(?:_|$)|certification(?:_|$))/i;
   const structuralCorrection = factUpdates.some((fact) => structuralFactKey.test(fact.key) && args.plan.facts.find((existing) => existing.key === fact.key)?.value !== fact.value);
   const simpleCompletedCorrection = !current && triggers.includes("possible_correction") && factUpdates.length > 0 && !structuralCorrection;
   const needsReplan = requestedReplan && !simpleCompletedCorrection && !(preserveExisting && !structuralCorrection);
@@ -1121,7 +1349,12 @@ export async function runPlannedTurn(args: { sessionId: string; messages: StudyM
     && current
     && current.requiredFactKeys.every((key) => factUpdates.some((fact) => fact.status === "inferred" && factSatisfies(key, fact, true))),
   );
-  let validation = validateCompletion(current, proposedStatus, mergedFacts, mayApplyAssumptions || modelRecordedGuidedAssumptions || (preserveExisting && currentHasRecordedAnswer));
+  const modelRecordedStandardChoice = Boolean(
+    /\bstandard\b/i.test(latestText)
+    && current
+    && current.requiredFactKeys.every((key) => factUpdates.some((fact) => fact.status === "inferred" && factSatisfies(key, fact, true))),
+  );
+  let validation = validateCompletion(current, proposedStatus, mergedFacts, mayApplyAssumptions || modelRecordedGuidedAssumptions || modelRecordedStandardChoice || (preserveExisting && currentHasRecordedAnswer));
   let forcedAdvance = false;
   let assumptionFacts = current
     ? mergedFacts.filter((fact) => current.requiredFactKeys.includes(fact.key) && fact.status === "inferred" && fact.value.trim())
@@ -1183,6 +1416,10 @@ export async function runPlannedTurn(args: { sessionId: string; messages: StudyM
       : "Everything else remains as previously specified.";
     if (activeNext) responseText += `\n\n[${activeNext.label}]\n${activeNext.suggestedQuestion}`;
     else responseText += `\n\n${completedConversationResponse()}`;
+  }
+  if (validation.status === "in_progress" && proposedStatus === "completed" && current) {
+    const acknowledgement = acknowledgementBeforeQuestion(responseText);
+    responseText = `${acknowledgement ? `${acknowledgement}\n\n` : ""}[${current.label}]\n${current.suggestedQuestion}`;
   }
   const activeNext = requirements.find((requirement) => requirement.id === currentRequirementId);
   if (["completed", "user_does_not_know", "not_applicable"].includes(validation.status) && activeNext && !responseText.includes("?")) {

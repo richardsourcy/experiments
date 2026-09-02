@@ -15,7 +15,7 @@ const structuralBucket = (value: string) => /destination|delivery_country|ship_t
   ? "destination"
   : /intended_use|use_case|product_use/i.test(value)
     ? "use"
-    : /product|type|identity|category/i.test(value)
+    : /product|type|identity|category|format|variant|subtype/i.test(value)
       ? "product"
       : null;
 
@@ -186,8 +186,8 @@ export async function POST(request: NextRequest) {
     });
     const completedContext = `${completedRequirement?.id || ""} ${completedRequirement?.label || ""} ${result.factUpdates.map((fact) => `${fact.key} ${fact.label}`).join(" ")}`;
     let researchStage: { id: string; streams: ResearchStream[]; reason: string } | null = null;
-    const initialPlanAlreadySpecific = createdInitialPlan && completedRequirement && !/product|type|identity|category|intended_use|use case/i.test(`${completedRequirement.id} ${completedRequirement.label}`);
-    if (initialPlanAlreadySpecific || /product|type|identity|category|intended_use|use case/i.test(completedContext)) {
+    const initialPlanAlreadySpecific = createdInitialPlan && completedRequirement && !/product|type|identity|category|format|variant|subtype|intended_use|use case/i.test(`${completedRequirement.id} ${completedRequirement.label}`);
+    if (initialPlanAlreadySpecific || /product|type|identity|category|format|variant|subtype|intended_use|use case/i.test(completedContext)) {
       researchStage = { id: "product_requirements", streams: ["quote_requirements", "product_edge_cases"], reason: "Product and use are now specific enough for supplier-requirement research" };
     } else if (/destination|delivery|location|postcode|postal|country/i.test(completedContext)) {
       researchStage = { id: "destination_compliance", streams: ["compliance"], reason: "Destination is now specific enough for compliance research" };

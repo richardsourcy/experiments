@@ -2,7 +2,7 @@ export type ModelKey = "luna" | "terra";
 export type Override = "automatic" | ModelKey;
 
 export type RequirementPriority = "essential" | "quote_affecting" | "optional";
-export type RequirementStatus = "not_started" | "in_progress" | "completed" | "user_does_not_know" | "not_applicable" | "invalidated";
+export type RequirementStatus = "not_started" | "in_progress" | "deferred" | "completed" | "user_does_not_know" | "not_applicable" | "invalidated";
 export type FactStatus = "confirmed" | "inferred" | "market_guidance" | "unknown";
 
 export type ResearchFinding = {
@@ -12,6 +12,9 @@ export type ResearchFinding = {
   detail: string;
   whyItMatters: string;
   priority: RequirementPriority;
+  applicability?: "applicable" | "conditional" | "not_applicable";
+  applicabilityReason?: string;
+  triggerConditions?: string[];
   sourceLabel: string;
   sourceUrl: string | null;
   sourceType: "primary" | "manufacturer" | "supplier" | "secondary" | "model_knowledge";
@@ -95,6 +98,21 @@ export type SourcingPlan = {
     plannerSystemPrompt: string;
     researchSystemPrompt: string | null;
     researchStages?: string[];
+    questionAudit?: {
+      model: "terra";
+      systemPrompt: string;
+      inputFingerprint: string;
+      outputFingerprint: string;
+      durationMs: number;
+      attempts: number;
+      groups: Array<{
+        sourceRequirementIds: string[];
+        canonicalConceptId: string;
+        disposition: "ask_buyer" | "defer_until_context" | "remove";
+        buyerQuestion: string | null;
+        reason: string;
+      }>;
+    };
     backgroundPreparation?: {
       reason: string;
       startedAt: string;
