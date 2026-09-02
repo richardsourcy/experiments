@@ -16,6 +16,9 @@ export type ResearchFinding = {
   sourceUrl: string | null;
   sourceType: "primary" | "manufacturer" | "supplier" | "secondary" | "model_knowledge";
   confidence: "high" | "medium" | "low";
+  decisionAxis: string;
+  requiredFactKeys: string[];
+  suggestedQuestion: string;
 };
 
 export type SourcingFact = {
@@ -91,6 +94,13 @@ export type SourcingPlan = {
     plannerModel: ModelKey;
     plannerSystemPrompt: string;
     researchSystemPrompt: string | null;
+    backgroundPreparation?: {
+      reason: string;
+      startedAt: string;
+      completedAt: string;
+      durationMs: number;
+      surfacedAtMessageId?: string;
+    };
   };
   createdAt: string;
   updatedAt: string;
@@ -106,6 +116,7 @@ export type StudyMessage = {
   topic_id: string | null;
   routing_reason: string | null;
   duration_ms: number | null;
+  perceived_duration_ms?: number | null;
   attempts: number | null;
   image_object_path: string | null;
   image_name: string | null;

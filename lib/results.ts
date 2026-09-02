@@ -14,6 +14,7 @@ type MessageRow = {
   model_key: ModelKey | null;
   topic_id: string | null;
   duration_ms: number | null;
+  perceived_duration_ms?: number | null;
   attempts: number | null;
   image_name: string | null;
   created_at: string;
@@ -88,7 +89,7 @@ export async function studyResults(): Promise<{ rows: ResultRow[]; transitions: 
 
   const { data: messageData, error: messageError } = await supabase
     .from("study_messages")
-    .select("id, session_id, ordinal, role, content, model_key, topic_id, duration_ms, attempts, image_name, created_at")
+    .select("*")
     .in("session_id", sessions.map((session) => session.id))
     .order("ordinal", { ascending: true })
     .limit(50_000);

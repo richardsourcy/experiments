@@ -32,7 +32,7 @@ function SessionCard({ session, favorite, title, onFavorite, onRename, initially
     {open && <div className="session-transcript">
       {session.messages.length ? session.messages.map((message) => <article className={`session-message ${message.role}`} key={message.id}>
         <div><p>{message.content}</p>{message.image_name && <span className="session-image">📷 {message.image_name}</span>}
-          {message.role === "assistant" && <small>{message.model_key === "terra" ? "Terra" : "Luna"} · {message.duration_ms === null ? "No response time" : `${(message.duration_ms / 1000).toFixed(2)}s`} · {message.attempts || 1} attempt{message.attempts === 1 ? "" : "s"}{message.topic_id ? ` · ${message.topic_id}` : ""}</small>}
+          {message.role === "assistant" && <small>{message.model_key === "terra" ? "Terra" : "Luna"} · {message.duration_ms === null ? "No response time" : `${(message.duration_ms / 1000).toFixed(2)}s${message.perceived_duration_ms == null ? "" : ` (${(message.perceived_duration_ms / 1000).toFixed(2)}s perceived)`}`} · {message.attempts || 1} attempt{message.attempts === 1 ? "" : "s"}{message.topic_id ? ` · ${message.topic_id}` : ""}</small>}
         </div>
       </article>) : <p className="empty-session">No messages were stored for this conversation.</p>}
       {session.latestPlan && <section className="planner-review">

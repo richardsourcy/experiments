@@ -9,6 +9,9 @@ export const researchFindingSchema = z.object({
   sourceUrl: z.string().nullable(),
   sourceType: z.enum(["primary", "manufacturer", "supplier", "secondary", "model_knowledge"]),
   confidence: z.enum(["high", "medium", "low"]),
+  decisionAxis: z.string().min(1).max(80).describe("One sourcing decision axis covered by this finding."),
+  requiredFactKeys: z.array(z.string().max(40).regex(/^[a-z0-9]+(?:_[a-z0-9]+)*$/)).min(1).max(3).describe("Atomic snake_case facts required to resolve this decision axis. Each key names one fact only and never contains alternatives or instructions."),
+  suggestedQuestion: z.string().min(1).max(180).describe("One concise buyer-facing question that collects the required facts."),
 });
 
 export const researchOutputSchema = z.object({

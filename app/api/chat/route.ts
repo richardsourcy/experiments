@@ -97,12 +97,12 @@ export async function POST(request: NextRequest) {
     const baseSystemPrompt = process.env.NODE_ENV === "development" && customSystemPrompt ? customSystemPrompt : SOURCY_SYSTEM_PROMPT;
     let plan = await loadPlan(sessionId);
     let initialTimings = { plannerLatencyMs: 0, researchLatencyMs: 0 };
-    let shouldResearchInBackground = false;
+    let createdInitialPlan = false;
     if (!plan || (!plan.currentRequirementId && plan.eligibility.allowed) || (!plan.eligibility.allowed && history.length > 0)) {
       const created = await createPlan(sessionId, [...history, userMessage], plan, plan ? "New information after the previous plan ended" : null, { deferResearch: true, plannerModel: "terra" });
       plan = created.plan;
       initialTimings = created.timings;
-      shouldResearchInBackground = true;
+      createdInitialPlan = true;
     }
     const result = await runPlannedTurn({
       sessionId,
@@ -142,18 +142,42 @@ export async function POST(request: NextRequest) {
       attempts: result.attempts,
       success: true,
     });
-    const responseDurationMs = Math.round(performance.now() - requestStartedAt);
-    const [messageDuration, decisionDuration, eventDuration] = await Promise.all([
-      supabase.from("study_messages").update({ duration_ms: responseDurationMs }).eq("id", assistantMessage.id),
-      supabase.from("study_turn_decisions").update({ response_latency_ms: responseDurationMs }).eq("id", decisionId),
-      supabase.from("study_events").update({ duration_ms: responseDurationMs }).eq("id", eventId),
+    const perceivedDurationMs = Math.round(performance.now() - requestStartedAt);
+    const backgroundDurationMs = result.backgroundPreparationLatencyMs;
+    const responseDurationMs = perceivedDurationMs + backgroundDurationMs;
+    const perceivedForStorage = backgroundDurationMs > 0 ? perceivedDurationMs : null;
+    let [messageDuration, decisionDuration, eventDuration] = await Promise.all([
+      supabase.from("study_messages").update({ duration_ms: responseDurationMs, perceived_duration_ms: perceivedForStorage }).eq("id", assistantMessage.id),
+      supabase.from("study_turn_decisions").update({ response_latency_ms: responseDurationMs, perceived_response_latency_ms: perceivedForStorage }).eq("id", decisionId),
+      supabase.from("study_events").update({ duration_ms: responseDurationMs, perceived_duration_ms: perceivedForStorage }).eq("id", eventId),
     ]);
+    if (messageDuration.error || decisionDuration.error || eventDuration.error) {
+      [messageDuration, decisionDuration, eventDuration] = await Promise.all([
+        supabase.from("study_messages").update({ duration_ms: responseDurationMs }).eq("id", assistantMessage.id),
+        supabase.from("study_turn_decisions").update({ response_latency_ms: responseDurationMs }).eq("id", decisionId),
+        supabase.from("study_events").update({ duration_ms: responseDurationMs }).eq("id", eventId),
+      ]);
+    }
     const durationError = messageDuration.error || decisionDuration.error || eventDuration.error;
     if (durationError) throw new Error(durationError.message);
     assistantMessage.duration_ms = responseDurationMs;
-    if (shouldResearchInBackground || result.needsReplan) {
+    assistantMessage.perceived_duration_ms = perceivedForStorage;
+    if (backgroundDurationMs > 0 && result.plan.debug?.backgroundPreparation) {
+      result.plan.debug.backgroundPreparation.surfacedAtMessageId = assistantMessage.id;
+      await supabase.from("study_plans").update({ plan: result.plan }).eq("id", result.plan.id);
+    }
+    const completedRequirement = result.plan.requirements.find((requirement) => requirement.id === result.requirementId);
+    const capturedSpecificContext = result.factUpdates.some((fact) => /product|type|identity|category|destination|delivery|location|postcode|postal|country/i.test(`${fact.key} ${fact.label}`));
+    const shouldRefreshForSpecificContext = result.appliedStatus === "completed"
+      && (capturedSpecificContext || Boolean(completedRequirement && /product|type|identity|category|destination|delivery|location|postcode|postal|country/i.test(`${completedRequirement.id} ${completedRequirement.label}`)));
+    if (createdInitialPlan || shouldRefreshForSpecificContext || result.needsReplan) {
+      const backgroundReason = result.needsReplan
+        ? result.replanReason || "Material conversation change"
+        : createdInitialPlan
+          ? "Initial sourcing plan research"
+        : `New specific context captured for ${completedRequirement?.label || "the sourcing request"}`;
       after(async () => {
-        try { await researchAndReplan(sessionId); }
+        try { await researchAndReplan(sessionId, backgroundReason); }
         catch (error) { console.warn("[planner-v3] Background research failed:", error instanceof Error ? error.message : "Unknown research error"); }
       });
     }
