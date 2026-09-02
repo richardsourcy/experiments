@@ -7,6 +7,7 @@ import { adminSupabase } from "./supabase";
 import type { FactsLedger, ModelKey, NextQuestionBrief, Override, PlanRequirement, ResearchFinding, RequirementStatus, SourcingFact, SourcingPlan, StudyMessage } from "./types";
 
 type PlannerTimings = { plannerLatencyMs: number; researchLatencyMs: number };
+export type ResearchStream = ResearchFinding["stream"];
 type TurnResult = {
   text: string;
   model: ModelKey;
@@ -105,6 +106,7 @@ async function structuredCall<T>(run: () => Promise<T>): Promise<{ value: T; dur
     try {
       return { value: await run(), durationMs: Math.round(performance.now() - started), attempts: attempt };
     } catch (error) {
+      if (error instanceof Error && (error.name === "AbortError" || /abort/i.test(error.message))) throw error;
       lastError = error;
       if (attempt < MAX_ATTEMPTS) await sleep(250 * 2 ** (attempt - 1));
     }
@@ -112,10 +114,10 @@ async function structuredCall<T>(run: () => Promise<T>): Promise<{ value: T; dur
   throw lastError instanceof Error ? lastError : new Error("The model could not complete this request.");
 }
 
-async function runResearch(messages: StudyMessage[]) {
+async function runResearch(messages: StudyMessage[], streams: ResearchStream[] = Object.keys(streamInstructions) as ResearchStream[], abortSignal?: AbortSignal) {
   const started = performance.now();
-  const streamBrief = Object.entries(streamInstructions).map(([stream, instruction]) => `${stream}: ${instruction}`).join("\n");
-  const system = `${RESEARCH_SYSTEM_PROMPT}\n\nResearch all four streams in one coordinated pass and tag every finding with its stream:\n${streamBrief}\n\n${SOURCING_PLAYBOOK}\n\nReturn only findings that could change the quote or prevent a supplier from quoting accurately. Maximum six findings per stream. ${hasLiveWebResearch() ? "Use web search and cite the strongest source for every finding." : "Live web search is unavailable. Return only cautious model-knowledge findings, with null source URLs and sourceType model_knowledge."}`;
+  const streamBrief = streams.map((stream) => `${stream}: ${streamInstructions[stream]}`).join("\n");
+  const system = `${RESEARCH_SYSTEM_PROMPT}\n\nResearch only these streams in one coordinated pass and tag every finding with its stream:\n${streamBrief}\n\n${SOURCING_PLAYBOOK}\n\nDo not produce findings for streams that were not requested. Return only findings that could change the quote or prevent a supplier from quoting accurately. Maximum six findings per requested stream. ${hasLiveWebResearch() ? "Use web search and cite the strongest source for every finding." : "Live web search is unavailable. Return only cautious model-knowledge findings, with null source URLs and sourceType model_knowledge."}`;
   const webSearch = webResearchTool();
   const call = async () => {
     const common = {
@@ -124,9 +126,10 @@ async function runResearch(messages: StudyMessage[]) {
       messages: await modelMessages(messages),
       output: Output.object({ schema: combinedResearchOutputSchema }),
       maxRetries: 0,
+      abortSignal,
     } as const;
     const result = webSearch
-      ? await generateText({ ...common, tools: { web_search: webSearch }, stopWhen: stepCountIs(5) })
+      ? await generateText({ ...common, tools: { web_search: webSearch }, stopWhen: stepCountIs(3) })
       : await generateText(common);
     const sourceUrls = (result.sources || []).flatMap((source) => source.sourceType === "url" ? [source.url] : []);
     return result.output.findings.map((finding) => {
@@ -139,18 +142,19 @@ async function runResearch(messages: StudyMessage[]) {
   try {
     const { value } = await structuredCall(call);
     const counts = new Map<ResearchFinding["stream"], number>();
-    const findings = value.map((finding): ResearchFinding => {
+    const findings = value.filter((finding) => streams.includes(finding.stream)).map((finding): ResearchFinding => {
       const count = (counts.get(finding.stream) || 0) + 1;
       counts.set(finding.stream, count);
       return {
         ...finding,
-        id: `${finding.stream}_${count}`,
+        id: `${finding.stream}_${cleanId(finding.decisionAxis, String(count))}`,
         decisionAxis: finding.decisionAxis.trim(),
         requiredFactKeys: [...new Set(finding.requiredFactKeys.map((key) => cleanId(key, "fact")))],
       };
     });
     return { findings, durationMs: Math.round(performance.now() - started), systemPrompt: system };
   } catch (error) {
+    if (abortSignal?.aborted) throw error;
     console.warn("[planner-v3] Research pass failed:", error instanceof Error ? error.message : "Unknown research error");
     return { findings: [], durationMs: Math.round(performance.now() - started), systemPrompt: system };
   }
@@ -316,7 +320,7 @@ function fallbackPlan(sessionId: string, version: number, reason: string | null,
   };
 }
 
-async function compilePlan(sessionId: string, version: number, messages: StudyMessage[], findings: ResearchFinding[], previousPlan: SourcingPlan | null, reason: string | null, plannerModel: ModelKey = "terra") {
+async function compilePlan(sessionId: string, version: number, messages: StudyMessage[], findings: ResearchFinding[], previousPlan: SourcingPlan | null, reason: string | null, plannerModel: ModelKey = "terra", abortSignal?: AbortSignal) {
   const previousPlanForPrompt = previousPlan ? { ...previousPlan, debug: undefined } : null;
   const system = `${PLANNER_SYSTEM_PROMPT}\n\n${SOURCING_PLAYBOOK}\n\n${ELIGIBILITY_PLAYBOOK}\n\nResearch findings (IDs are stable and may be referenced by requirements):\n${JSON.stringify(findings)}\n\nPrevious plan and confirmed state, if this is a replan:\n${previousPlanForPrompt ? JSON.stringify(previousPlanForPrompt) : "None"}\n\nCreate a quote-ready plan made of short, low-cognitive-load steps. Do not reduce the number of requirements by combining independent decisions. Preserve confirmed facts from the previous plan unless the conversation corrects them. A user declining or not knowing an answer can resolve a requirement. Essential requirements come first; optional requirements should normally be omitted. Use research finding IDs exactly as supplied.`;
   const started = performance.now();
@@ -328,11 +332,13 @@ async function compilePlan(sessionId: string, version: number, messages: StudyMe
         messages: await modelMessages(messages),
         output: Output.object({ schema: planOutputSchema }),
         maxRetries: 0,
+        abortSignal,
       });
       return result.output;
     });
     return { draft: ensureResearchCoverage(normalizePlanOutput(value, findings, sessionId, version, reason), findings), durationMs, systemPrompt: system };
   } catch (error) {
+    if (abortSignal?.aborted) throw error;
     console.warn("[planner-v3] Plan compilation fell back:", error instanceof Error ? error.message : "Unknown planner error");
     return { draft: ensureResearchCoverage(fallbackPlan(sessionId, version, reason, findings), findings), durationMs: Math.round(performance.now() - started), systemPrompt: system };
   }
@@ -353,6 +359,20 @@ async function saveFacts(plan: SourcingPlan, sourceMessageId: string | null = nu
   }));
   const { error } = await adminSupabase().from("study_facts").upsert(rows, { onConflict: "session_id,fact_key" });
   if (error) throw new Error(error.message);
+}
+
+async function loadStoredFacts(sessionId: string): Promise<SourcingFact[]> {
+  const { data, error } = await adminSupabase().from("study_facts").select("fact_key,label,value,status,source,source_message_id,updated_at").eq("session_id", sessionId);
+  if (error) throw new Error(error.message);
+  return (data || []).map((row) => ({
+    key: row.fact_key,
+    label: row.label,
+    value: row.value,
+    status: row.status,
+    source: row.source,
+    sourceMessageId: row.source_message_id,
+    updatedAt: row.updated_at,
+  })) as SourcingFact[];
 }
 
 async function saveResearch(plan: SourcingPlan) {
@@ -385,8 +405,9 @@ function stabilizeBackgroundHandoff(requirements: PlanRequirement[], previousPla
   if (!previousPlan?.currentRequirementId) return { requirements, currentRequirementId: null as string | null };
   const previousCurrent = previousPlan.requirements.find((requirement) => requirement.id === previousPlan.currentRequirementId);
   if (!previousCurrent) return { requirements, currentRequirementId: null as string | null };
+  const previousConcepts = new Set(previousCurrent.requiredFactKeys.map(factConcept));
   const active = requirements.find((requirement) => requirement.id === previousCurrent.id)
-    || requirements.find((requirement) => requirement.requiredFactKeys.some((key) => previousCurrent.requiredFactKeys.includes(key)));
+    || requirements.find((requirement) => requirement.requiredFactKeys.some((key) => previousConcepts.has(factConcept(key))));
   if (!active) return { requirements, currentRequirementId: null as string | null };
   const terminalStatuses = new Set<RequirementStatus>(["completed", "user_does_not_know", "not_applicable"]);
   if (terminalStatuses.has(active.status)) return {
@@ -406,23 +427,35 @@ function stabilizeBackgroundHandoff(requirements: PlanRequirement[], previousPla
   return { requirements: [...before, activeRequirement, ...after], currentRequirementId: activeRequirement.id };
 }
 
-export async function createPlan(sessionId: string, messages: StudyMessage[], previousPlan: SourcingPlan | null = null, reason: string | null = null, options: { deferResearch?: boolean; researchFindings?: ResearchFinding[]; researchLatencyMs?: number; researchSystemPrompt?: string | null; plannerModel?: ModelKey; touchSessionActivity?: boolean; backgroundStartedAtMs?: number; backgroundReason?: string; preserveVisibleRequirement?: boolean } = {}): Promise<{ plan: SourcingPlan; timings: PlannerTimings }> {
-  const version = (previousPlan?.version || 0) + 1;
+export async function createPlan(sessionId: string, messages: StudyMessage[], previousPlan: SourcingPlan | null = null, reason: string | null = null, options: { deferResearch?: boolean; researchFindings?: ResearchFinding[]; researchLatencyMs?: number; researchSystemPrompt?: string | null; plannerModel?: ModelKey; touchSessionActivity?: boolean; backgroundStartedAtMs?: number; backgroundReason?: string; preserveVisibleRequirement?: boolean; researchStreams?: ResearchStream[]; abortSignal?: AbortSignal; completedResearchStage?: string } = {}): Promise<{ plan: SourcingPlan; timings: PlannerTimings }> {
+  let statePlan = previousPlan;
+  let version = (statePlan?.version || 0) + 1;
   const research = options.researchFindings
       ? { findings: options.researchFindings, durationMs: options.researchLatencyMs || 0, systemPrompt: options.researchSystemPrompt || null }
       : options.deferResearch
       ? { findings: [], durationMs: 0, systemPrompt: null }
-      : await runResearch(messages);
-  const compiled = await compilePlan(sessionId, version, messages, research.findings, previousPlan, reason, options.plannerModel || "terra");
+      : await runResearch(messages, options.researchStreams, options.abortSignal);
+  const compiled = await compilePlan(sessionId, version, messages, research.findings, statePlan, reason, options.plannerModel || "terra", options.abortSignal);
+  if (options.backgroundStartedAtMs) {
+    const freshestPlan = await loadPlan(sessionId);
+    if (freshestPlan && (!statePlan || freshestPlan.version >= statePlan.version)) statePlan = freshestPlan;
+    version = (statePlan?.version || 0) + 1;
+  }
+  const storedFacts = options.backgroundStartedAtMs ? await loadStoredFacts(sessionId) : [];
   const id = crypto.randomUUID();
   const plannerModel = options.plannerModel || "terra";
-  const previousRequirements = new Map(previousPlan?.requirements.map((requirement) => [requirement.id, requirement]) || []);
-  const mergedPlanFacts = mergeFacts(previousPlan?.facts || [], compiled.draft.facts);
+  const previousRequirements = new Map(statePlan?.requirements.map((requirement) => [requirement.id, requirement]) || []);
+  const mergedPlanFacts = options.backgroundStartedAtMs
+    ? mergeFacts(mergeFacts(compiled.draft.facts, statePlan?.facts || []), storedFacts)
+    : mergeFacts(statePlan?.facts || [], compiled.draft.facts);
   const preparedRequirements = compiled.draft.requirements.map((requirement) => ({
     ...requirement,
     clarificationAttempts: previousRequirements.get(requirement.id)?.clarificationAttempts || 0,
   }));
-  const handoff = options.preserveVisibleRequirement ? stabilizeBackgroundHandoff(preparedRequirements, previousPlan) : null;
+  const reconciled = reconcileRequirementState(preparedRequirements, mergedPlanFacts);
+  const handoff = options.preserveVisibleRequirement ? stabilizeBackgroundHandoff(reconciled.requirements, statePlan) : null;
+  const finalRequirements = handoff?.requirements || reconciled.requirements;
+  const finalCurrentRequirementId = handoff?.currentRequirementId || reconciled.currentRequirementId;
   const backgroundPreparation = options.backgroundStartedAtMs ? {
     reason: options.backgroundReason || reason || "Background plan refresh",
     startedAt: new Date(options.backgroundStartedAtMs).toISOString(),
@@ -432,13 +465,21 @@ export async function createPlan(sessionId: string, messages: StudyMessage[], pr
   const plan: SourcingPlan = {
     ...compiled.draft,
     id,
+    version,
     facts: mergedPlanFacts,
-    requirements: handoff?.requirements || preparedRequirements,
-    currentRequirementId: handoff?.currentRequirementId || compiled.draft.currentRequirementId,
-    debug: { plannerModel, plannerSystemPrompt: compiled.systemPrompt, researchSystemPrompt: research.systemPrompt, backgroundPreparation },
+    research: mergeResearchFindings(statePlan?.research || [], compiled.draft.research),
+    requirements: finalRequirements,
+    currentRequirementId: finalCurrentRequirementId,
+    debug: {
+      plannerModel,
+      plannerSystemPrompt: compiled.systemPrompt,
+      researchSystemPrompt: research.systemPrompt,
+      researchStages: [...new Set([...(statePlan?.debug?.researchStages || []), ...(options.completedResearchStage ? [options.completedResearchStage] : [])])],
+      backgroundPreparation,
+    },
   };
   const supabase = adminSupabase();
-  if (previousPlan) await supabase.from("study_plans").update({ status: "superseded", updated_at: new Date().toISOString() }).eq("id", previousPlan.id);
+  if (statePlan) await supabase.from("study_plans").update({ status: "superseded", updated_at: new Date().toISOString() }).eq("id", statePlan.id);
   const status = plan.eligibility.allowed ? "active" : "rejected";
   const { error } = await supabase.from("study_plans").insert({
     id,
@@ -460,40 +501,65 @@ export async function createPlan(sessionId: string, messages: StudyMessage[], pr
   return { plan, timings: { plannerLatencyMs: compiled.durationMs, researchLatencyMs: research.durationMs } };
 }
 
-export async function researchAndReplan(sessionId: string, reason = "Background supplier research") {
+const backgroundPlanningJobs = new Map<string, { controller: AbortController; promise: Promise<void> }>();
+
+function structuralResearchFingerprint(plan: SourcingPlan) {
+  return plan.facts
+    .filter((fact) => ["intended_use", "destination_country"].includes(factConcept(fact.key)) || /product|type|identity|category/.test(fact.key))
+    .map((fact) => `${factConcept(fact.key)}=${fact.value.trim().toLowerCase()}`)
+    .sort()
+    .join("|");
+}
+
+function mergeResearchFindings(existing: ResearchFinding[], updates: ResearchFinding[]) {
+  const merged = new Map(existing.map((finding) => [`${finding.stream}:${factConcept(finding.decisionAxis)}`, finding]));
+  for (const finding of updates) merged.set(`${finding.stream}:${factConcept(finding.decisionAxis)}`, finding);
+  return [...merged.values()];
+}
+
+async function performResearchAndReplan(sessionId: string, reason: string, stage: string, streams: ResearchStream[], abortSignal: AbortSignal, force = false) {
   const backgroundStartedAtMs = Date.now();
   const startingPlan = await loadPlan(sessionId);
   if (!startingPlan || !startingPlan.eligibility.allowed) return;
+  const startingFingerprint = structuralResearchFingerprint(startingPlan);
+  if (!force && startingPlan.debug?.researchStages?.includes(stage)) return;
   const supabase = adminSupabase();
   const { data: initialRows, error: initialError } = await supabase.from("study_messages").select("*").eq("session_id", sessionId).order("ordinal");
   if (initialError) throw new Error(initialError.message);
-  const research = await runResearch((initialRows || []) as StudyMessage[]);
+  const researchResult = await runResearch((initialRows || []) as StudyMessage[], streams, abortSignal);
+  const findings = stage === "product_requirements"
+    ? researchResult.findings.filter((finding) => !finding.requiredFactKeys.some((key) => /quantity|volume|moq|price|budget|delivery|destination|timeline|lead_time|certification|compliance|artwork|branding|custom/i.test(key)))
+    : researchResult.findings;
+  const research = { ...researchResult, findings };
+  if (abortSignal.aborted) throw new DOMException("Background planning was superseded.", "AbortError");
   if (!research.findings.length) return;
   const latestPlan = await loadPlan(sessionId);
   if (!latestPlan) return;
-  if (latestPlan.version !== startingPlan.version && reason === "Initial sourcing plan research") return;
+  if (startingFingerprint !== structuralResearchFingerprint(latestPlan)) throw new DOMException("Background planning was superseded by a structural change.", "AbortError");
+  if (!force && latestPlan.debug?.researchStages?.includes(stage)) return;
   const { data: latestRows, error: latestError } = await supabase.from("study_messages").select("*").eq("session_id", sessionId).order("ordinal");
   if (latestError) throw new Error(latestError.message);
+  const combinedResearch = mergeResearchFindings(latestPlan.research || [], research.findings);
   const requirementMatches = new Map<string, string[]>();
   const unmatchedEssential: ResearchFinding[] = [];
-  const knownFactKeys = new Set(latestPlan.facts.filter((fact) => fact.value.trim()).map((fact) => fact.key));
   for (const finding of research.findings) {
     const requiredKeys = finding.requiredFactKeys || [];
     let best: { id: string; score: number } | null = null;
     for (const requirement of latestPlan.requirements) {
-      const score = requiredKeys.filter((key) => requirement.requiredFactKeys.includes(key)).length;
+      const requirementConcepts = new Set(requirement.requiredFactKeys.map(factConcept));
+      const score = requiredKeys.filter((key) => requirementConcepts.has(factConcept(key))).length;
       if (!best || score > best.score) best = { id: requirement.id, score };
     }
     if (best && best.score > 0) requirementMatches.set(best.id, [...(requirementMatches.get(best.id) || []), finding.id]);
-    const covered = requiredKeys.length > 0 && requiredKeys.every((key) => knownFactKeys.has(key) || latestPlan.requirements.some((requirement) => requirement.requiredFactKeys.includes(key)));
+    const covered = requiredKeys.length > 0 && requiredKeys.every((key) => latestPlan.facts.some((fact) => factSatisfies(key, fact)) || latestPlan.requirements.some((requirement) => requirement.requiredFactKeys.some((plannedKey) => factConcept(plannedKey) === factConcept(key))));
     if (finding.priority === "essential" && !covered) unmatchedEssential.push(finding);
   }
   if (!unmatchedEssential.length) {
     const enrichedPlan: SourcingPlan = {
       ...latestPlan,
-      research: research.findings,
+      research: combinedResearch,
       requirements: latestPlan.requirements.map((requirement) => ({ ...requirement, researchFindingIds: [...new Set([...requirement.researchFindingIds, ...(requirementMatches.get(requirement.id) || [])])] })),
-      debug: latestPlan.debug ? { ...latestPlan.debug, researchSystemPrompt: research.systemPrompt } : latestPlan.debug,
+      debug: latestPlan.debug ? { ...latestPlan.debug, researchSystemPrompt: research.systemPrompt, researchStages: [...new Set([...(latestPlan.debug.researchStages || []), stage])] } : latestPlan.debug,
       updatedAt: new Date().toISOString(),
     };
     await saveResearch(enrichedPlan);
@@ -511,9 +577,72 @@ export async function researchAndReplan(sessionId: string, reason = "Background 
     });
     return;
   }
+  if (!force) {
+    const latestFacts = mergeFacts(latestPlan.facts, await loadStoredFacts(sessionId));
+    const existingConcepts = new Set(latestPlan.requirements.flatMap((requirement) => requirement.requiredFactKeys.map(factConcept)));
+    const additions: PlanRequirement[] = unmatchedEssential.flatMap((finding) => {
+      const missingKeys = (finding.requiredFactKeys || []).filter((key) => !latestFacts.some((fact) => factSatisfies(key, fact)) && !existingConcepts.has(factConcept(key)));
+      if (!missingKeys.length) return [];
+      missingKeys.forEach((key) => existingConcepts.add(factConcept(key)));
+      return [{
+        id: cleanId(`${stage}_${finding.decisionAxis}`, `${stage}_requirement`),
+        label: finding.decisionAxis,
+        rationale: finding.whyItMatters,
+        supplierReason: finding.whyItMatters,
+        priority: finding.priority,
+        requiredFactKeys: missingKeys,
+        optionalFactKeys: [],
+        completionRule: `The required facts (${missingKeys.join(", ")}) are confirmed, explicitly unknown, supplier-recommended, or not applicable.`,
+        dependencies: [],
+        suggestedQuestion: finding.suggestedQuestion,
+        ownerModel: "terra" as const,
+        researchFindingIds: [finding.id],
+        status: "not_started" as const,
+        clarificationAttempts: 0,
+      }];
+    });
+    const currentIndex = latestPlan.requirements.findIndex((requirement) => requirement.id === latestPlan.currentRequirementId);
+    const requirementsWithResearch = currentIndex >= 0
+      ? [...latestPlan.requirements.slice(0, currentIndex + 1), ...additions, ...latestPlan.requirements.slice(currentIndex + 1)]
+      : [...additions, ...latestPlan.requirements];
+    const reconciled = reconcileRequirementState(requirementsWithResearch, latestFacts);
+    const preparedPlan: SourcingPlan = {
+      ...latestPlan,
+      facts: latestFacts,
+      research: combinedResearch,
+      requirements: reconciled.requirements,
+      currentRequirementId: reconciled.currentRequirementId,
+      debug: latestPlan.debug ? {
+        ...latestPlan.debug,
+        researchSystemPrompt: research.systemPrompt,
+        researchStages: [...new Set([...(latestPlan.debug.researchStages || []), stage])],
+        backgroundPreparation: {
+          reason,
+          startedAt: new Date(backgroundStartedAtMs).toISOString(),
+          completedAt: new Date().toISOString(),
+          durationMs: Math.max(0, Date.now() - backgroundStartedAtMs),
+        },
+      } : latestPlan.debug,
+      updatedAt: new Date().toISOString(),
+    };
+    await Promise.all([saveFacts(preparedPlan), saveResearch(preparedPlan)]);
+    await persistUpdatedPlan(preparedPlan, { touchSessionActivity: false });
+    await supabase.from("study_events").insert({
+      kind: "plan_research",
+      session_id: sessionId,
+      model_key: "terra",
+      topic_id: preparedPlan.currentRequirementId,
+      routing_reason: `planner_v3_background_${stage}`,
+      router_latency_ms: research.durationMs,
+      duration_ms: 0,
+      attempts: 1,
+      success: true,
+    });
+    return;
+  }
   const replanReason = `${reason}: supplier research found ${unmatchedEssential.length} uncovered essential requirement${unmatchedEssential.length === 1 ? "" : "s"}`;
   const replanned = await createPlan(sessionId, (latestRows || []) as StudyMessage[], latestPlan, replanReason, {
-    researchFindings: research.findings,
+    researchFindings: combinedResearch,
     researchLatencyMs: research.durationMs,
     researchSystemPrompt: research.systemPrompt,
     touchSessionActivity: false,
@@ -521,6 +650,8 @@ export async function researchAndReplan(sessionId: string, reason = "Background 
     backgroundStartedAtMs,
     backgroundReason: reason,
     preserveVisibleRequirement: true,
+    abortSignal,
+    completedResearchStage: stage,
   });
   await supabase.from("study_events").insert({
     kind: "plan_research",
@@ -533,6 +664,24 @@ export async function researchAndReplan(sessionId: string, reason = "Background 
     attempts: 1,
     success: true,
   });
+}
+
+export async function researchAndReplan(sessionId: string, reason = "Background supplier research", options: { stage?: string; streams?: ResearchStream[]; cancelExisting?: boolean; force?: boolean } = {}) {
+  const existing = backgroundPlanningJobs.get(sessionId);
+  if (existing) {
+    if (options.cancelExisting) existing.controller.abort();
+    try { await existing.promise; } catch { /* a superseded background job is expected */ }
+  }
+  const controller = new AbortController();
+  const stage = options.stage || "product_requirements";
+  const streams = options.streams || ["quote_requirements", "product_edge_cases"];
+  const promise = performResearchAndReplan(sessionId, reason, stage, streams, controller.signal, Boolean(options.force));
+  backgroundPlanningJobs.set(sessionId, { controller, promise });
+  try {
+    await promise;
+  } finally {
+    if (backgroundPlanningJobs.get(sessionId)?.promise === promise) backgroundPlanningJobs.delete(sessionId);
+  }
 }
 
 function uniqueFacts(facts: SourcingFact[]) {
@@ -629,14 +778,63 @@ function mergeFacts(existing: SourcingFact[], updates: SourcingFact[]) {
   return [...merged.values()];
 }
 
+function factConcept(key: string) {
+  const normalized = cleanId(key, key);
+  if (/ply/.test(normalized)) return "ply_count";
+  if (/basis_weight|paper_weight|gsm/.test(normalized)) return "basis_weight";
+  if (/fiber|fibre|pulp|material/.test(normalized)) return "material";
+  if (/(?:sheet|tissue)_(dimensions|size)|finished_sheet_size/.test(normalized)) return "sheet_dimensions";
+  if (/sheet_width/.test(normalized)) return "sheet_width";
+  if (/sheet_(length|height)/.test(normalized)) return "sheet_length";
+  if (/tissue_format|supply_format|product_format/.test(normalized)) return "product_format";
+  if (/sheets_per_(pack|box)|tissues_per_(pack|box)|pack_count/.test(normalized)) return "units_per_pack";
+  if (/^(?:total_)?(?:order_)?quantity$|total_(?:box|pack|unit)_quantity/.test(normalized)) return "order_quantity";
+  if (/intended_use|tissue_use|product_use|use_case/.test(normalized)) return "intended_use";
+  if (/customization|customisation|branding_requirement|artwork|logo|print/.test(normalized)) return "customization";
+  if (/delivery_timeline|required_(?:arrival|delivery|in_hand)_date|lead_time|timeline_(?:acceptable|flexibility)|four_week_timeline/.test(normalized)) return "delivery_timeline";
+  if (/certification|compliance|required_certifications/.test(normalized)) return "compliance";
+  if (/target.*(?:price|budget)|budget_status|commercial_target/.test(normalized)) return "budget";
+  if (/destination_country|delivery_country|ship_to_country/.test(normalized)) return "destination_country";
+  if (/postcode|postal_code|zip_code/.test(normalized)) return "destination_postcode";
+  return normalized;
+}
+
+function factSatisfies(requiredKey: string, fact: SourcingFact, allowInferred = true) {
+  if (!fact.value.trim() || !["confirmed", "unknown", ...(allowInferred ? ["inferred" as const] : [])].includes(fact.status as "confirmed" | "unknown" | "inferred")) return false;
+  const required = factConcept(requiredKey);
+  const actual = factConcept(fact.key);
+  if (required === actual) return true;
+  if ((required === "sheet_width" || required === "sheet_length") && actual === "sheet_dimensions") return fact.status === "unknown" || /supplier|recommend|standard|open/i.test(fact.value);
+  return false;
+}
+
+function factsSatisfyRequirement(requirement: PlanRequirement, facts: SourcingFact[]) {
+  return requirement.requiredFactKeys.length > 0 && requirement.requiredFactKeys.every((key) => facts.some((fact) => factSatisfies(key, fact)));
+}
+
+function reconcileRequirementState(requirements: PlanRequirement[], facts: SourcingFact[]) {
+  const deduplicated = [...new Map(requirements.map((requirement) => [
+    [...new Set(requirement.requiredFactKeys.map(factConcept))].sort().join("|") || requirement.id,
+    requirement,
+  ])).values()];
+  const reconciled = deduplicated.map((requirement) => factsSatisfyRequirement(requirement, facts)
+    ? { ...requirement, status: "completed" as const }
+    : requirement);
+  const current = reconciled.find((requirement) => requirement.status === "in_progress")
+    || reconciled.find((requirement) => requirement.status === "not_started" || requirement.status === "invalidated")
+    || null;
+  return {
+    requirements: reconciled.map((requirement) => requirement.id === current?.id && requirement.status !== "in_progress" ? { ...requirement, status: "in_progress" as const } : requirement),
+    currentRequirementId: current?.id || null,
+  };
+}
+
 type CompletionValidation = { status: RequirementStatus; reason: string; missingFactKeys: string[] };
 
 function validateCompletion(requirement: PlanRequirement | null, proposed: TurnOutput["currentRequirementStatus"], facts: SourcingFact[], allowInferred = false): CompletionValidation {
   if (!requirement) return { status: "completed", reason: "No unresolved requirement remained.", missingFactKeys: [] };
   if (proposed === "user_does_not_know" || proposed === "not_applicable") return { status: proposed, reason: `The requirement was explicitly resolved as ${proposed}.`, missingFactKeys: [] };
-  const usableStatuses: SourcingFact["status"][] = allowInferred ? ["confirmed", "unknown", "inferred"] : ["confirmed", "unknown"];
-  const usable = new Set(facts.filter((fact) => fact.value.trim() && usableStatuses.includes(fact.status)).map((fact) => fact.key));
-  const missing = requirement.requiredFactKeys.filter((key) => !usable.has(key));
+  const missing = requirement.requiredFactKeys.filter((key) => !facts.some((fact) => factSatisfies(key, fact, allowInferred)));
   if (proposed !== "completed") return { status: "in_progress", reason: "The model determined that clarification is still needed.", missingFactKeys: missing };
   return missing.length
     ? { status: "in_progress", reason: `Completion was rejected because required facts are missing: ${missing.join(", ")}.`, missingFactKeys: missing }
@@ -817,7 +1015,7 @@ export async function runPlannedTurn(args: { sessionId: string; messages: StudyM
   const structuralCorrection = factUpdates.some((fact) => structuralFactKey.test(fact.key) && args.plan.facts.find((existing) => existing.key === fact.key)?.value !== fact.value);
   const simpleCompletedCorrection = !current && triggers.includes("possible_correction") && factUpdates.length > 0 && !structuralCorrection;
   const needsReplan = requestedReplan && !simpleCompletedCorrection && !(preserveExisting && !structuralCorrection);
-  const currentHasRecordedAnswer = Boolean(current && current.requiredFactKeys.every((key) => mergedFacts.some((fact) => fact.key === key && fact.value.trim() && ["confirmed", "unknown", "inferred"].includes(fact.status))));
+  const currentHasRecordedAnswer = Boolean(current && current.requiredFactKeys.every((key) => mergedFacts.some((fact) => factSatisfies(key, fact, true))));
   if (preserveExisting && currentHasRecordedAnswer) proposedStatus = "completed";
   const mayApplyAssumptions = clarificationBudgetExhausted && !preserveExisting && !needsReplan && proposedStatus !== "user_does_not_know" && proposedStatus !== "not_applicable";
   let validation = validateCompletion(current, proposedStatus, mergedFacts, mayApplyAssumptions || (preserveExisting && currentHasRecordedAnswer));
@@ -847,14 +1045,13 @@ export async function runPlannedTurn(args: { sessionId: string; messages: StudyM
       validation = { ...validation, reason: "The clarification budget was exhausted, so unresolved facts were recorded as explicit working assumptions and the conversation advanced." };
     }
   }
-  const usableFactKeys = new Set(mergedFacts.filter((fact) => fact.value.trim() && (fact.status === "confirmed" || fact.status === "unknown")).map((fact) => fact.key));
   const requirements = args.plan.requirements.map((requirement) => {
     if (requirement.id === current?.id) return {
       ...requirement,
       status: validation.status,
       clarificationAttempts: validation.status === "in_progress" ? priorClarificationAttempts + 1 : priorClarificationAttempts,
     };
-    if (["not_started", "in_progress", "invalidated"].includes(requirement.status) && requirement.requiredFactKeys.length && requirement.requiredFactKeys.every((key) => usableFactKeys.has(key))) return { ...requirement, status: "completed" as const };
+    if (["not_started", "in_progress", "invalidated"].includes(requirement.status) && requirement.requiredFactKeys.length && requirement.requiredFactKeys.every((key) => mergedFacts.some((fact) => factSatisfies(key, fact, false)))) return { ...requirement, status: "completed" as const };
     return requirement;
   });
   const unresolved = requirements.slice(Math.max(0, currentIndex + 1)).filter((requirement) => ["not_started", "in_progress", "invalidated"].includes(requirement.status));

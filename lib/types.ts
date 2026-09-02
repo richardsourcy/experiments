@@ -94,6 +94,7 @@ export type SourcingPlan = {
     plannerModel: ModelKey;
     plannerSystemPrompt: string;
     researchSystemPrompt: string | null;
+    researchStages?: string[];
     backgroundPreparation?: {
       reason: string;
       startedAt: string;

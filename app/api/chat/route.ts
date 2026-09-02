@@ -1,6 +1,6 @@
 import { after, NextRequest, NextResponse } from "next/server";
 import { DEFAULT_MODEL, LEGACY_DEFAULT_TOPIC_ID, MAX_IMAGE_BYTES, UPLOAD_BUCKET } from "@/lib/config";
-import { createPlan, loadPlan, recordTurnDecision, researchAndReplan, runPlannedTurn } from "@/lib/planner";
+import { createPlan, loadPlan, recordTurnDecision, researchAndReplan, runPlannedTurn, type ResearchStream } from "@/lib/planner";
 import { adminSupabase } from "@/lib/supabase";
 import { SOURCY_SYSTEM_PROMPT } from "@/lib/system-prompt";
 import type { ModelKey, Override, StudyMessage } from "@/lib/types";
@@ -11,6 +11,13 @@ export const maxDuration = 180;
 
 const validSessionId = (value: string) => /^[a-zA-Z0-9-]{16,80}$/.test(value);
 const safeFilename = (name: string) => name.toLowerCase().replace(/[^a-z0-9._-]/g, "-").slice(-120) || "image";
+const structuralBucket = (value: string) => /destination|delivery_country|ship_to_country/i.test(value)
+  ? "destination"
+  : /intended_use|use_case|product_use/i.test(value)
+    ? "use"
+    : /product|type|identity|category/i.test(value)
+      ? "product"
+      : null;
 
 async function ensureSession(sessionId: string): Promise<void> {
   const supabase = adminSupabase();
@@ -104,6 +111,10 @@ export async function POST(request: NextRequest) {
       initialTimings = created.timings;
       createdInitialPlan = true;
     }
+    const structuralFactsBeforeTurn = new Map(plan.facts.flatMap((fact) => {
+      const bucket = structuralBucket(`${fact.key} ${fact.label}`);
+      return bucket ? [[bucket, fact.value.trim().toLowerCase()] as const] : [];
+    }));
     const result = await runPlannedTurn({
       sessionId,
       messages: [...history, userMessage],
@@ -167,18 +178,30 @@ export async function POST(request: NextRequest) {
       await supabase.from("study_plans").update({ plan: result.plan }).eq("id", result.plan.id);
     }
     const completedRequirement = result.plan.requirements.find((requirement) => requirement.id === result.requirementId);
-    const capturedSpecificContext = result.factUpdates.some((fact) => /product|type|identity|category|destination|delivery|location|postcode|postal|country/i.test(`${fact.key} ${fact.label}`));
-    const shouldRefreshForSpecificContext = result.appliedStatus === "completed"
-      && (capturedSpecificContext || Boolean(completedRequirement && /product|type|identity|category|destination|delivery|location|postcode|postal|country/i.test(`${completedRequirement.id} ${completedRequirement.label}`)));
-    if (createdInitialPlan || shouldRefreshForSpecificContext || result.needsReplan) {
-      const backgroundReason = result.needsReplan
-        ? result.replanReason || "Material conversation change"
-        : createdInitialPlan
-          ? "Initial sourcing plan research"
-        : `New specific context captured for ${completedRequirement?.label || "the sourcing request"}`;
+    const structuralCorrection = result.factUpdates.some((fact) => {
+      const bucket = structuralBucket(`${fact.key} ${fact.label}`);
+      const prior = bucket ? structuralFactsBeforeTurn.get(bucket) : null;
+      return Boolean(prior && prior !== fact.value.trim().toLowerCase());
+    });
+    const completedContext = `${completedRequirement?.id || ""} ${completedRequirement?.label || ""} ${result.factUpdates.map((fact) => `${fact.key} ${fact.label}`).join(" ")}`;
+    let researchStage: { id: string; streams: ResearchStream[]; reason: string } | null = null;
+    const initialPlanAlreadySpecific = createdInitialPlan && completedRequirement && !/product|type|identity|category|intended_use|use case/i.test(`${completedRequirement.id} ${completedRequirement.label}`);
+    if (initialPlanAlreadySpecific || /product|type|identity|category|intended_use|use case/i.test(completedContext)) {
+      researchStage = { id: "product_requirements", streams: ["quote_requirements", "product_edge_cases"], reason: "Product and use are now specific enough for supplier-requirement research" };
+    } else if (/destination|delivery|location|postcode|postal|country/i.test(completedContext)) {
+      researchStage = { id: "destination_compliance", streams: ["compliance"], reason: "Destination is now specific enough for compliance research" };
+    } else if (/quantity|volume|moq|custom|branding|artwork|logo|print/i.test(completedContext)) {
+      researchStage = { id: "commercial_feasibility", streams: ["commercial_feasibility"], reason: "Quantity or customization is now specific enough for commercial-feasibility research" };
+    }
+    if ((createdInitialPlan && initialPlanAlreadySpecific) || (result.appliedStatus === "completed" && researchStage) || result.needsReplan) {
+      if (!researchStage) researchStage = { id: "product_requirements", streams: ["quote_requirements", "product_edge_cases"], reason: "Material sourcing requirements changed" };
+      const backgroundReason = result.needsReplan ? result.replanReason || researchStage.reason : researchStage.reason;
+      const stage = researchStage;
       after(async () => {
-        try { await researchAndReplan(sessionId, backgroundReason); }
-        catch (error) { console.warn("[planner-v3] Background research failed:", error instanceof Error ? error.message : "Unknown research error"); }
+        try { await researchAndReplan(sessionId, backgroundReason, { stage: stage.id, streams: stage.streams, cancelExisting: structuralCorrection, force: result.needsReplan }); }
+        catch (error) {
+          if (!(error instanceof Error) || error.name !== "AbortError") console.warn("[planner-v3] Background research failed:", error instanceof Error ? error.message : "Unknown research error");
+        }
       });
     }
     return NextResponse.json({ userMessage, assistantMessage, status: `${model === "luna" ? "Luna" : "Terra"} replied.` });
