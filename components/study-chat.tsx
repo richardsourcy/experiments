@@ -178,7 +178,7 @@ export function StudyChat() {
         <div className="dev-prompt-actions"><button type="button" onClick={resetSystemPrompt} disabled={sending}>Restore default</button><button type="button" onClick={() => setDevPromptOpen(false)} disabled={sending}>Cancel</button><button type="button" onClick={saveSystemPrompt} disabled={sending}>Save system prompt</button></div>
       </section>}
       <div className="message-area" aria-live="polite">
-        {messages.length === 0 && <div className="empty-chat">This is your conversation with <strong>Richard from Sourcy</strong>. Tell us what you&apos;d like to source to get started.</div>}
+        {messages.length === 0 && <article className="message-row assistant"><div className="message-bubble"><p>Hi, what can I help you source today?</p></div></article>}
         {messages.map((message) => <Fragment key={message.id}>
           <article className={`message-row ${message.role}`}>
             <div className="message-bubble">
