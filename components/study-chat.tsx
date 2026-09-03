@@ -29,20 +29,24 @@ export function StudyChat() {
   const [verboseReplies, setVerboseReplies] = useState(false);
   const [debugLogs, setDebugLogs] = useState<DebugLog[]>([]);
   const [initialPlanning, setInitialPlanning] = useState(false);
+  const [extendedWait, setExtendedWait] = useState(false);
   const [systemPrompt, setSystemPrompt] = useState(SOURCY_SYSTEM_PROMPT);
   const [image, setImage] = useState<File | null>(null);
   const [status, setStatus] = useState("Ready.");
   const [sending, setSending] = useState(false);
+  const [suggestedChoices, setSuggestedChoices] = useState<string[]>([]);
   const fileInput = useRef<HTMLInputElement>(null);
   const bottom = useRef<HTMLDivElement>(null);
   const textarea = useRef<HTMLTextAreaElement>(null);
+  const completedMessageIndex = messages.findIndex((message) => message.routing_reason === "planner_v3_complete");
+  const turnsToRfq = completedMessageIndex < 0 ? null : messages.slice(0, completedMessageIndex).filter((message) => message.role === "user").length;
 
   useEffect(() => {
     const stored = window.localStorage.getItem(SESSION_KEY) || createSessionId();
     window.localStorage.setItem(SESSION_KEY, stored);
     setSessionId(stored);
     fetch(`/api/messages?sessionId=${encodeURIComponent(stored)}`).then(async (response) => response.ok ? response.json() : { messages: [] })
-      .then((data) => setMessages(data.messages || [])).catch(() => setStatus("Could not load the previous conversation."));
+      .then((data) => { setMessages(data.messages || []); setSuggestedChoices(data.suggestedChoices || []); }).catch(() => setStatus("Could not load the previous conversation."));
   }, []);
   useEffect(() => {
     setDevModeEnabled(window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1");
@@ -68,17 +72,21 @@ export function StudyChat() {
   useEffect(() => { bottom.current?.scrollIntoView({ behavior: "smooth", block: "end" }); }, [messages, sending]);
   useEffect(() => { if (!sending) textarea.current?.focus(); }, [sending]);
 
-  async function send(event?: FormEvent) {
+  async function send(event?: FormEvent, suggestedAnswer?: string) {
     event?.preventDefault();
-    if (sending || !sessionId || (!text.trim() && !image)) return;
-    const messageText = text;
+    const submittedText = suggestedAnswer ?? text;
+    if (sending || !sessionId || (!submittedText.trim() && !image)) return;
+    const messageText = submittedText;
     const selectedImage = image;
+    const previousChoices = suggestedChoices;
     const isInitialPlan = messages.length === 0;
     setSending(true);
     setInitialPlanning(isInitialPlan);
+    setExtendedWait(false);
     setStatus(isInitialPlan ? "Preparing your sourcing plan…" : "Sending…");
+    const extendedWaitTimer = window.setTimeout(() => setExtendedWait(true), 4_500);
     const data = new FormData();
-    data.set("sessionId", sessionId); data.set("text", text); data.set("override", override);
+    data.set("sessionId", sessionId); data.set("text", submittedText); data.set("override", override);
     if (devModeEnabled) data.set("systemPrompt", systemPrompt);
     if (image) data.set("image", image);
     const preview = selectedImage ? URL.createObjectURL(selectedImage) : undefined;
@@ -90,7 +98,7 @@ export function StudyChat() {
       image_object_path: null, image_name: selectedImage?.name || null, image_mime_type: selectedImage?.type || null,
       created_at: new Date().toISOString(), image_url: preview, pending: true,
     }]);
-    setText(""); setImage(null); setOverride("automatic");
+    setText(""); setImage(null); setSuggestedChoices([]); setOverride("automatic");
     try {
       const controller = new AbortController();
       const timeout = window.setTimeout(() => controller.abort(), 90_000);
@@ -98,21 +106,23 @@ export function StudyChat() {
       window.clearTimeout(timeout);
       const payload = await response.json();
       if (!response.ok) throw new Error(payload.error || "Response failed.");
-      setMessages((current) => [...current.filter((message) => message.id !== optimisticId), { ...payload.userMessage, image_url: preview }, payload.assistantMessage]);
+      setMessages((current) => [...current.filter((message) => message.id !== optimisticId), { ...payload.userMessage, image_url: preview }, payload.assistantMessage, ...(payload.closingMessage ? [payload.closingMessage] : [])]);
+      setSuggestedChoices(payload.suggestedChoices || []);
       setStatus(payload.status || "Ready.");
     } catch (error) {
       if (preview) URL.revokeObjectURL(preview);
       setMessages((current) => current.filter((message) => message.id !== optimisticId));
       setText(messageText);
       setImage(selectedImage);
+      setSuggestedChoices(previousChoices);
       setStatus(error instanceof DOMException && error.name === "AbortError" ? "The response took too long. Your message is ready to send again." : error instanceof Error ? error.message : "Response failed.");
-    } finally { setSending(false); setInitialPlanning(false); }
+    } finally { window.clearTimeout(extendedWaitTimer); setSending(false); setInitialPlanning(false); setExtendedWait(false); }
   }
 
   function newChat() {
     const next = createSessionId();
     window.localStorage.setItem(SESSION_KEY, next);
-    setSessionId(next); setMessages([]); setDebugLogs([]); setInitialPlanning(false); setText(""); setImage(null); setOverride("automatic"); setStatus("New study conversation started.");
+    setSessionId(next); setMessages([]); setDebugLogs([]); setInitialPlanning(false); setText(""); setImage(null); setSuggestedChoices([]); setOverride("automatic"); setStatus("New study conversation started.");
     textarea.current?.focus();
   }
 
@@ -175,25 +185,31 @@ export function StudyChat() {
               {message.content && <p>{message.content}</p>}
               {message.image_url && <img src={message.image_url} alt={message.image_name || "Uploaded image"} />}
               {message.role === "user" && message.pending && <small className="user-meta">Sending…</small>}
-              {message.role === "assistant" && <small className="response-meta" title={message.perceived_duration_ms == null ? "End-to-end response time" : "Total work time; perceived time is the wait after you sent the message"}>{message.routing_reason === "planner_v3_fast_path" ? "Plan" : modelLabel(message.model_key)} · {((message.duration_ms || 0) / 1000).toFixed(2)}s{message.perceived_duration_ms == null ? "" : ` (${(message.perceived_duration_ms / 1000).toFixed(2)}s perceived)`} · {message.attempts ?? 1} attempt{message.attempts === 1 ? "" : "s"}</small>}
+              {message.role === "assistant" && message.routing_reason !== "planner_v3_closing" && <small className="response-meta" title={message.perceived_duration_ms == null ? "End-to-end response time" : "Total work time; perceived time is the wait after you sent the message"}>{message.routing_reason === "planner_v3_fast_path" ? "Plan" : modelLabel(message.model_key)} · {((message.duration_ms || 0) / 1000).toFixed(2)}s{message.perceived_duration_ms == null ? "" : ` (${(message.perceived_duration_ms / 1000).toFixed(2)}s perceived)`} · {message.attempts ?? 1} attempt{message.attempts === 1 ? "" : "s"}</small>}
             </div>
           </article>
           {verboseReplies && message.role === "assistant" && debugLogs.filter((log) => log.assistantMessageId === message.id).map((log) => <article className="message-row assistant debug-log" key={log.id}>
             <div className="message-bubble debug-bubble"><details><summary>{log.title}</summary><pre>{log.content}</pre></details></div>
           </article>)}
         </Fragment>)}
-        {sending && initialPlanning && <article className="message-row assistant"><div className="message-bubble planning-progress"><strong>Preparing sourcing plan</strong><div className="planning-track"><span /></div><small>Building the first structured plan. Supplier research can continue in the background.</small></div></article>}
-        {sending && !initialPlanning && <article className="message-row assistant"><div className="message-bubble typing"><span></span><span></span><span></span></div></article>}
+        {sending && initialPlanning && <article className="message-row assistant"><div className="message-bubble planning-progress"><strong>Understanding your request</strong><div className="planning-track"><span /></div><small>Terra is identifying the product and its intended use before planning begins.</small></div></article>}
+        {sending && !initialPlanning && extendedWait && <article className="message-row assistant"><div className="message-bubble planning-progress"><strong>Preparing the next step</strong><div className="planning-track"><span /></div><small>Terra may be clarifying your request or building and checking the sourcing questions.</small></div></article>}
+        {sending && !initialPlanning && !extendedWait && <article className="message-row assistant"><div className="message-bubble typing"><span></span><span></span><span></span></div></article>}
+        {turnsToRfq !== null && <div className="turn-counter" aria-label={`${turnsToRfq} turns to RFQ`}>{turnsToRfq} turn{turnsToRfq === 1 ? "" : "s"} to RFQ</div>}
         <div ref={bottom} />
       </div>
       <form className="composer" onSubmit={send}>
         {image && <div className="attachment-preview"><span>📷 {image.name}</span><button type="button" onClick={() => setImage(null)} aria-label={`Remove ${image.name}`}>×</button></div>}
+        {suggestedChoices.length === 3 && !sending && <div className="quick-replies" aria-label="Suggested answers">
+          <div>{suggestedChoices.map((choice) => <button type="button" key={choice} onClick={() => void send(undefined, choice)}>{choice}</button>)}</div>
+          <span>or</span>
+        </div>}
         <div className="message-composer">
           <input ref={fileInput} type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden onChange={(event) => setImage(event.target.files?.[0] || null)} />
           <button className="attach-button" type="button" onClick={() => fileInput.current?.click()} disabled={sending} aria-label="Attach image" title="Attach image">＋</button>
           <textarea ref={textarea} value={text} onChange={(event) => setText(event.target.value)} onKeyDown={onKeyDown}
             onPaste={(event) => { const pasted = [...event.clipboardData.files].find((file) => file.type.startsWith("image/")); if (pasted) setImage(pasted); }}
-            placeholder="Message Richard from Sourcy" rows={1} disabled={sending} />
+            placeholder={suggestedChoices.length === 3 ? "Specify your own answer" : "Message Richard from Sourcy"} rows={1} disabled={sending} />
           <div className="composer-actions">
             <button className="model-switch" type="button" onClick={() => setModelPickerOpen((open) => !open)} disabled={sending} aria-label="Choose the next reply model" title="Choose the next reply model">⇄</button>
             {modelPickerOpen && <div className="model-menu"><p>Next reply model</p><button type="button" onClick={() => { setOverride("automatic"); setModelPickerOpen(false); }} className={override === "automatic" ? "selected" : ""}>Automatic (Terra)</button><button type="button" onClick={() => { setOverride("luna"); setModelPickerOpen(false); }} className={override === "luna" ? "selected" : ""}>Luna</button><button type="button" onClick={() => { setOverride("terra"); setModelPickerOpen(false); }} className={override === "terra" ? "selected" : ""}>Terra</button></div>}

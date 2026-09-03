@@ -1,5 +1,6 @@
 export type ModelKey = "luna" | "terra";
 export type Override = "automatic" | ModelKey;
+export type UserIntent = "direct_answer" | "request_recommendation" | "confirm_assumption" | "reject_assumption" | "correction" | "preserve_existing" | "ask_for_clarification" | "side_discussion" | "leave_to_supplier" | "backtrack" | "continue" | "refusal" | "other";
 
 export type RequirementPriority = "essential" | "quote_affecting" | "optional";
 export type RequirementStatus = "not_started" | "in_progress" | "deferred" | "completed" | "user_does_not_know" | "not_applicable" | "invalidated";
@@ -45,6 +46,13 @@ export type PlanRequirement = {
   completionRule: string;
   dependencies: string[];
   suggestedQuestion: string;
+  suggestedChoices?: string[];
+  expertGuidance?: string;
+  recommendedFacts?: Array<{ key: string; label: string; value: string }>;
+  pendingConfirmation?: {
+    kind: "recommendation" | "interpretation" | "working_default";
+    facts: Array<{ key: string; label: string; value: string }>;
+  } | null;
   ownerModel: ModelKey;
   researchFindingIds: string[];
   status: RequirementStatus;
@@ -60,6 +68,12 @@ export type NextQuestionBrief = {
     suggestedQuestion: string;
     completionRule: string;
     requiredFactKeys: string[];
+    expertGuidance?: string;
+    recommendedFacts?: Array<{ key: string; label: string; value: string }>;
+    pendingConfirmation?: {
+      kind: "recommendation" | "interpretation" | "working_default";
+      facts: Array<{ key: string; label: string; value: string }>;
+    } | null;
     clarificationAttempts: number;
     clarificationsRemaining: number;
   } | null;
@@ -94,10 +108,22 @@ export type SourcingPlan = {
   currentRequirementId: string | null;
   replanReason: string | null;
   debug?: {
+    phase?: "discovery" | "questionnaire";
     plannerModel: ModelKey;
     plannerSystemPrompt: string;
     researchSystemPrompt: string | null;
-    researchStages?: string[];
+    discovery?: {
+      model: "terra";
+      systemPrompt: string;
+      durationMs: number;
+      attempts: number;
+      output: {
+        eligibility: { allowed: boolean; reason: string | null };
+        product: { state: "missing" | "ambiguous" | "confirmed"; value: string | null };
+        useCase: { state: "missing" | "inferred_unconfirmed" | "confirmed"; value: string | null };
+        reply: string;
+      };
+    };
     questionAudit?: {
       model: "terra";
       systemPrompt: string;
@@ -107,18 +133,23 @@ export type SourcingPlan = {
       attempts: number;
       groups: Array<{
         sourceRequirementIds: string[];
-        canonicalConceptId: string;
         disposition: "ask_buyer" | "defer_until_context" | "remove";
-        buyerQuestion: string | null;
-        reason: string;
+        guidance: {
+          text: string;
+          recommendedFacts: Array<{ key: string; label: string; value: string }>;
+        } | null;
       }>;
-    };
-    backgroundPreparation?: {
-      reason: string;
-      startedAt: string;
-      completedAt: string;
-      durationMs: number;
-      surfacedAtMessageId?: string;
+      additions?: Array<{
+        label: string;
+        requiredFactKeys: string[];
+        buyerQuestion: string;
+        suggestedChoices?: string[];
+        guidance: {
+          text: string;
+          recommendedFacts: Array<{ key: string; label: string; value: string }>;
+        } | null;
+        insertBeforeRequirementId: string | null;
+      }>;
     };
   };
   createdAt: string;

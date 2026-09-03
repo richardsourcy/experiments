@@ -45,20 +45,22 @@ export async function GET(request: NextRequest) {
     for (const row of plansResult.data || []) {
       const plan = row.plan as SourcingPlan;
       const assistantMessageId = decisionsByPlanId.get(row.id) || nearestEarlierAssistant(row.created_at);
-      if (plan.debug?.plannerSystemPrompt) logs.push({
+      if (plan.debug?.phase !== "discovery" && plan.debug?.plannerSystemPrompt) logs.push({
         id: `plan-prompt-${row.id}`,
         title: `Planning prompt · v${row.version} · ${plan.debug.plannerModel === "terra" ? "Terra" : "Luna"}`,
         content: plan.debug.plannerSystemPrompt,
         createdAt: debugTimestamp(row.created_at, 0),
         assistantMessageId,
       });
-      logs.push({
-        id: `plan-output-${row.id}`,
-        title: `Planning output · v${row.version}`,
-        content: pretty({ productSummary: plan.productSummary, eligibility: plan.eligibility, currentRequirementId: plan.currentRequirementId, facts: plan.facts, requirements: plan.requirements }),
-        createdAt: debugTimestamp(row.created_at, 1),
-        assistantMessageId,
-      });
+      if (plan.debug?.phase !== "discovery") {
+        logs.push({
+          id: `plan-output-${row.id}`,
+          title: `Planning output · v${row.version}`,
+          content: pretty({ productSummary: plan.productSummary, eligibility: plan.eligibility, currentRequirementId: plan.currentRequirementId, facts: plan.facts, requirements: plan.requirements }),
+          createdAt: debugTimestamp(row.created_at, 1),
+          assistantMessageId,
+        });
+      }
       if (plan.debug?.researchSystemPrompt) logs.push({
         id: `research-prompt-${row.id}`,
         title: `Supplier research prompt · v${row.version}`,
@@ -84,7 +86,7 @@ export async function GET(request: NextRequest) {
         logs.push({
           id: `question-audit-output-${row.id}`,
           title: `Question audit output · v${row.version} · ${plan.debug.questionAudit.durationMs}ms`,
-          content: pretty(plan.debug.questionAudit.groups),
+          content: pretty({ groups: plan.debug.questionAudit.groups, additions: plan.debug.questionAudit.additions || [] }),
           createdAt: debugTimestamp(row.created_at, 5),
           assistantMessageId,
         });
@@ -99,6 +101,30 @@ export async function GET(request: NextRequest) {
         contextTokenEstimate?: number;
         evaluatorTrace?: { ran?: boolean; triggers?: string[]; model?: string; durationMs?: number; attempts?: number; systemPrompt?: string | null; output?: unknown; error?: string | null };
       };
+      if (snapshot.phase === "discovery") {
+        if (debug.writerSystemPrompt) logs.push({
+          id: `discovery-prompt-${row.id}`,
+          title: "Discovery prompt · Terra",
+          content: debug.writerSystemPrompt,
+          createdAt: debugTimestamp(row.created_at, -2),
+          assistantMessageId: row.assistant_message_id,
+        });
+        logs.push({
+          id: `discovery-output-${row.id}`,
+          title: `Discovery output · Terra · ${row.response_latency_ms || 0}ms end to end`,
+          content: pretty(snapshot.output || {}),
+          createdAt: debugTimestamp(row.created_at, -1),
+          assistantMessageId: row.assistant_message_id,
+        });
+        logs.push({
+          id: `discovery-decision-${row.id}`,
+          title: "Discovery decision",
+          content: pretty({ reason: row.decision_reason, factUpdates: row.fact_updates, responseMs: row.response_latency_ms }),
+          createdAt: debugTimestamp(row.created_at, 0),
+          assistantMessageId: row.assistant_message_id,
+        });
+        continue;
+      }
       if (debug.writerSystemPrompt) logs.push({
         id: `writer-prompt-${row.id}`,
         title: `Reply prompt · plan v${row.plan_version} · ${row.model_key === "terra" ? "Terra" : "Luna"}`,
@@ -145,6 +171,7 @@ export async function GET(request: NextRequest) {
         id: `turn-decision-${row.id}`,
         title: `Completion decision · ${row.model_key === "terra" ? "Terra" : "Luna"}`,
         content: pretty({
+          semanticIntents: snapshot.semanticIntents || [],
           requirementId: row.requirement_id,
           proposedStatus: row.proposed_status,
           appliedStatus: row.applied_status,
