@@ -45,6 +45,10 @@ export type PlanRequirement = {
   optionalFactKeys: string[];
   completionRule: string;
   dependencies: string[];
+  activation?: {
+    factKey: string;
+    matchValues: string[];
+  } | null;
   suggestedQuestion: string;
   suggestedChoices?: string[];
   expertGuidance?: string;

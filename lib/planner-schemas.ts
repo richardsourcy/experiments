@@ -90,6 +90,10 @@ const requirementSchema = z.object({
   optionalFactKeys: z.array(z.string()).max(1).describe("At most one optional fact from the same decision axis."),
   completionRule: z.string().min(1),
   dependencies: z.array(z.string()),
+  activation: z.object({
+    factKey: z.string().min(1).max(40),
+    matchValues: z.array(z.string().min(1).max(80)).min(1).max(5),
+  }).nullable().describe("A structured condition for a deferred follow-up requirement. Null for ordinary requirements."),
   suggestedQuestion: z.string().min(1).max(180).describe("One concise natural question about one decision axis; never a checklist of independent attributes."),
   suggestedChoices: z.array(z.string().min(1).max(60)).max(3).describe("Zero or three concise mutually exclusive buyer choices. Use an empty array when free-form input is more appropriate."),
   ownerModel: z.enum(["luna", "terra"]),

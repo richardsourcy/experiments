@@ -329,6 +329,10 @@ function normalizePlanOutput(output: PlanOutput, findings: ResearchFinding[], se
       requiredFactKeys: requirement.requiredFactKeys.map((key) => cleanId(key, "fact")),
       optionalFactKeys: requirement.optionalFactKeys.map((key) => cleanId(key, "fact")),
       suggestedChoices: normalizeSuggestedChoices(requirement.suggestedChoices),
+      activation: requirement.activation ? {
+        factKey: cleanId(requirement.activation.factKey, "fact"),
+        matchValues: [...new Set(requirement.activation.matchValues.map((value) => value.trim()).filter(Boolean))],
+      } : null,
       dependencies: requirement.dependencies.map((dependency) => cleanId(dependency, dependency)),
       researchFindingIds: [...new Set([
         ...requirement.researchFindingIds.filter((id) => findings.some((finding) => finding.id === id)),
@@ -793,6 +797,7 @@ async function runQuestionAudit(plan: SourcingPlan, messages: StudyMessage[], ab
     requiredFactKeys: requirement.requiredFactKeys,
     suggestedQuestion: requirement.suggestedQuestion,
     suggestedChoices: requirement.suggestedChoices || [],
+    activation: requirement.activation || null,
   }));
   const facts = uniqueFacts(plan.facts).filter((fact) => fact.value.trim()).map(({ key, value, status }) => ({ key, value, status }));
   const system = `${QUESTION_AUDIT_SYSTEM_PROMPT}\n\n<request_context>\n${JSON.stringify({ productSummary: plan.productSummary, knownFacts: facts, candidates })}\n</request_context>`;
@@ -840,7 +845,7 @@ function applyQuestionAudit(plan: SourcingPlan, audit: QuestionAuditOutput, meta
         .filter((fact) => availableConcepts.has(factConcept(fact.key)));
       replacements.set(base.id, {
         ...base,
-        status: group.disposition === "defer_until_context" ? "deferred" : base.status === "deferred" ? "not_started" : base.status,
+        status: group.disposition === "defer_until_context" ? "deferred" : base.activation ? base.status : base.status === "deferred" ? "not_started" : base.status,
         expertGuidance: group.disposition === "ask_buyer" ? group.guidance?.text : undefined,
         recommendedFacts: group.disposition === "ask_buyer" && recommendedFacts.length ? recommendedFacts : undefined,
         researchFindingIds,
@@ -1089,6 +1094,24 @@ function normalizeConditionalFacts(facts: SourcingFact[]) {
     : facts;
 }
 
+function syncConditionalRequirementBranches(requirements: PlanRequirement[], facts: SourcingFact[]) {
+  return requirements.map((requirement) => {
+    if (!requirement.activation) return requirement;
+    const controllingFact = [...facts].reverse().find((fact) => factConcept(fact.key) === factConcept(requirement.activation!.factKey) && fact.value.trim());
+    if (!controllingFact) return ["completed", "user_does_not_know"].includes(requirement.status)
+      ? requirement
+      : { ...requirement, status: "deferred" as const };
+    const actual = cleanId(controllingFact.value, controllingFact.value.toLowerCase());
+    const active = requirement.activation.matchValues.some((candidate) => {
+      const expected = cleanId(candidate, candidate.toLowerCase());
+      return actual === expected || actual.includes(expected) || expected.includes(actual);
+    });
+    if (!active) return { ...requirement, status: "not_applicable" as const, pendingConfirmation: null };
+    if (["deferred", "not_applicable", "invalidated"].includes(requirement.status)) return { ...requirement, status: "not_started" as const };
+    return requirement;
+  });
+}
+
 function syncBrandingArtworkBranch(requirements: PlanRequirement[], facts: SourcingFact[]) {
   const customization = requirements.find((requirement) => requirement.requiredFactKeys.some((key) => factConcept(key) === "customization"));
   if (!customization) return requirements;
@@ -1124,7 +1147,7 @@ function syncBrandingArtworkBranch(requirements: PlanRequirement[], facts: Sourc
 
 function reconcileRequirementState(requirements: PlanRequirement[], facts: SourcingFact[]) {
   const unique = new Map<string, PlanRequirement>();
-  for (const requirement of syncBrandingArtworkBranch(requirements, facts)) {
+  for (const requirement of syncConditionalRequirementBranches(syncBrandingArtworkBranch(requirements, facts), facts)) {
     const concepts = [...new Set(requirement.requiredFactKeys.map(factConcept))].sort();
     const conceptKey = concepts.join("|") || requirement.id;
     if (unique.has(conceptKey)) continue;
@@ -1287,7 +1310,7 @@ export async function runPlannedTurn(args: { sessionId: string; messages: StudyM
       updatedAt: now,
     };
     const mergedFacts = normalizeConditionalFacts(mergeFacts(args.plan.facts, [factUpdate]));
-    const branchRequirements = syncBrandingArtworkBranch(args.plan.requirements, mergedFacts);
+    const branchRequirements = syncConditionalRequirementBranches(syncBrandingArtworkBranch(args.plan.requirements, mergedFacts), mergedFacts);
     const branchCurrentIndex = branchRequirements.findIndex((requirement) => requirement.id === current.id);
     const directNext = branchRequirements.slice(branchCurrentIndex + 1).find((requirement) => ["not_started", "in_progress", "invalidated"].includes(requirement.status) && !factsSatisfyRequirement(requirement, mergedFacts)) || null;
     if (directNext) {
@@ -1516,7 +1539,7 @@ export async function runPlannedTurn(args: { sessionId: string; messages: StudyM
     return requirement;
   });
   const priorArtwork = requirements.find((requirement) => requirement.id === "branding_artwork_readiness");
-  requirements = syncBrandingArtworkBranch(requirements, mergedFacts);
+  requirements = syncConditionalRequirementBranches(syncBrandingArtworkBranch(requirements, mergedFacts), mergedFacts);
   const artwork = requirements.find((requirement) => requirement.id === "branding_artwork_readiness");
   const artworkJustActivated = artwork?.status === "not_started" && priorArtwork?.status !== "not_started" && priorArtwork?.status !== "in_progress";
   const updatedCurrentIndex = requirements.findIndex((requirement) => requirement.id === current?.id);
