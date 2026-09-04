@@ -623,11 +623,11 @@ async function compilePlan(sessionId: string, version: number, messages: StudyMe
 }
 
 async function saveFacts(plan: SourcingPlan, sourceMessageId: string | null = null) {
-  if (customizationSelection(plan.facts) === "unbranded") {
+  if (customizationSelection(plan.facts, plan.requirements) === "unbranded") {
     const { error: cleanupError } = await adminSupabase().from("study_facts")
       .delete()
       .eq("session_id", plan.sessionId)
-      .in("fact_key", ["artwork_readiness", "design_readiness", "print_ready_artwork", "logo_file_readiness"]);
+      .in("fact_key", ["artwork_readiness", "design_readiness", "print_ready_artwork", "logo_file_readiness", "custom_design_brief"]);
     if (cleanupError) throw new Error(cleanupError.message);
   }
   if (!plan.facts.length) return;
@@ -687,7 +687,7 @@ export async function createPlan(sessionId: string, messages: StudyMessage[], pr
   const id = crypto.randomUUID();
   const plannerModel = options.plannerModel || "terra";
   const previousRequirements = new Map(statePlan?.requirements.map((requirement) => [requirement.id, requirement]) || []);
-  const mergedPlanFacts = normalizeConditionalFacts(mergeFacts(statePlan?.facts || [], compiled.draft.facts));
+  const mergedPlanFacts = normalizeConditionalFacts(mergeFacts(statePlan?.facts || [], compiled.draft.facts), compiled.draft.requirements);
   const preparedRequirements = compiled.draft.requirements.map((requirement) => ({
     ...requirement,
     clarificationAttempts: previousRequirements.get(requirement.id)?.clarificationAttempts || 0,
@@ -1071,7 +1071,7 @@ function factConcept(key: string) {
   if (/intended_use|tissue_use|product_use|use_case/.test(normalized)) return "intended_use";
   if (/artwork_readiness|design_readiness|print_ready_artwork|logo_file_readiness/.test(normalized)) return "artwork_readiness";
   if (/customization|customisation|branding_requirement|artwork|logo|print/.test(normalized)) return "customization";
-  if (/delivery_(?:timeline|date|deadline)|required_(?:arrival|delivery|in_hand)_date|lead_time|timeline_(?:acceptable|flexibility)|four_week_timeline/.test(normalized)) return "delivery_timeline";
+  if (/delivery_(?:timeline|timeframe|date|deadline)|required_(?:(?:arrival|delivery|in_hand)_(?:date|timeframe)|timeline)|lead_time|timeline_(?:acceptable|flexibility)|four_week_timeline/.test(normalized)) return "delivery_timeline";
   if (/certification|compliance|required_certifications|required_product_standard|required_conformity_evidence|conformity_documents?/.test(normalized)) return "compliance";
   if (/target.*(?:price|budget)|budget_status|commercial_target/.test(normalized)) return "budget";
   if (/destination_country|delivery_country|ship_to_country/.test(normalized)) return "destination_country";
@@ -1102,18 +1102,23 @@ function factsSatisfyRequirement(requirement: PlanRequirement, facts: SourcingFa
   return requirement.requiredFactKeys.length > 0 && requirement.requiredFactKeys.every((key) => facts.some((fact) => factSatisfies(key, fact)));
 }
 
-function customizationSelection(facts: SourcingFact[]) {
+function customizationSelection(facts: SourcingFact[], requirements: PlanRequirement[] = []) {
   const fact = [...facts].reverse().find((candidate) => factConcept(candidate.key) === "customization" && candidate.value.trim());
   if (!fact) return "unknown" as const;
-  const value = fact.value.toLowerCase();
+  const value = normalizedLiteral(fact.value);
+  const customizationRequirement = requirements.find((requirement) => requirement.requiredFactKeys.some((key) => factConcept(key) === "customization"));
+  const choices = normalizeSuggestedChoices(customizationRequirement?.suggestedChoices);
+  const selectedChoice = choices.find((choice) => normalizedLiteral(choice) === value);
+  const standardChoice = choices.find((choice) => /\b(?:standard|unbranded|plain|stock|off[ -]the[ -]shelf|no customization)\b/i.test(choice));
+  if (selectedChoice && standardChoice) return normalizedLiteral(selectedChoice) === normalizedLiteral(standardChoice) ? "unbranded" as const : "custom" as const;
   if (/unbranded|plain packaging|no (?:custom|brand|logo|print)|without (?:custom|brand|logo|print)|not required/.test(value)) return "unbranded" as const;
-  if (/private.?label|custom|brand|logo|artwork|printed packaging/.test(value)) return "custom" as const;
+  if (/private.?label|custom|bespoke|brand|logo|artwork|design|personalized|personalised|printed packaging/.test(value)) return "custom" as const;
   return "unknown" as const;
 }
 
-function normalizeConditionalFacts(facts: SourcingFact[]) {
-  return customizationSelection(facts) === "unbranded"
-    ? facts.filter((fact) => factConcept(fact.key) !== "artwork_readiness")
+function normalizeConditionalFacts(facts: SourcingFact[], requirements: PlanRequirement[] = []) {
+  return customizationSelection(facts, requirements) === "unbranded"
+    ? facts.filter((fact) => factConcept(fact.key) !== "artwork_readiness" && cleanId(fact.key, fact.key) !== "custom_design_brief")
     : facts;
 }
 
@@ -1144,7 +1149,7 @@ function syncBrandingArtworkBranch(requirements: PlanRequirement[], facts: Sourc
   }));
   const genericArtworkIndex = requirements.findIndex((requirement) => requirement.id === "branding_artwork_readiness");
   const hasSpecificArtworkCoverage = [...existingIndexes].some((index) => index !== genericArtworkIndex);
-  const selection = customizationSelection(facts);
+  const selection = customizationSelection(facts, requirements);
   const desiredStatus: RequirementStatus = selection === "custom" ? "not_started" : selection === "unbranded" ? "not_applicable" : "deferred";
   if (existingIndexes.size) return requirements.map((requirement, index) => {
     if (!existingIndexes.has(index)) return requirement;
@@ -1155,16 +1160,16 @@ function syncBrandingArtworkBranch(requirements: PlanRequirement[], facts: Sourc
   });
   const artworkRequirement: PlanRequirement = {
     id: "branding_artwork_readiness",
-    label: "Artwork readiness",
-    rationale: "Artwork readiness affects packaging setup, design support, cost, and lead time only when branding is required.",
-    supplierReason: "Suppliers need to know whether artwork is ready or design support should be included.",
+    label: "Customization details",
+    rationale: "Suppliers need enough detail, a reference, or a request for design support to understand a bespoke or branded product.",
+    supplierReason: "Suppliers need to understand the requested customization and whether artwork or design support is available.",
     priority: "quote_affecting",
-    requiredFactKeys: ["artwork_readiness"],
+    requiredFactKeys: ["custom_design_brief"],
     optionalFactKeys: [],
-    completionRule: "The buyer states whether print-ready artwork exists, only a logo exists, or design help is needed.",
+    completionRule: "The buyer describes the customization, provides or promises a reference/artwork file, or asks for supplier design support.",
     dependencies: [customization.id],
-    suggestedQuestion: "Do you already have print-ready artwork or a logo file?",
-    suggestedChoices: ["Artwork ready", "Logo only", "Need design help"],
+    suggestedQuestion: "Please describe the customization you want, share a reference or artwork, or tell me if you need supplier design support.",
+    suggestedChoices: [],
     ownerModel: "terra",
     researchFindingIds: [],
     status: desiredStatus,
@@ -1339,7 +1344,7 @@ export async function runPlannedTurn(args: { sessionId: string; messages: StudyM
       sourceMessageId: args.latestUserMessageId,
       updatedAt: now,
     };
-    const mergedFacts = normalizeConditionalFacts(mergeFacts(args.plan.facts, [factUpdate]));
+    const mergedFacts = normalizeConditionalFacts(mergeFacts(args.plan.facts, [factUpdate]), args.plan.requirements);
     const branchRequirements = syncConditionalRequirementBranches(syncBrandingArtworkBranch(args.plan.requirements, mergedFacts), mergedFacts);
     const branchCurrentIndex = branchRequirements.findIndex((requirement) => requirement.id === current.id);
     const directNext = branchRequirements.slice(branchCurrentIndex + 1).find((requirement) => ["not_started", "in_progress", "invalidated"].includes(requirement.status) && !factsSatisfyRequirement(requirement, mergedFacts)) || null;
@@ -1355,8 +1360,10 @@ export async function runPlannedTurn(args: { sessionId: string; messages: StudyM
       await saveFacts(plan, args.latestUserMessageId);
       await persistUpdatedPlan(plan);
       const deterministicPrompt = "Deterministic plan response: record the clear single-fact answer and serve the next prepared question without calling a language model.";
+      const timelineWarning = tightDeliveryWarning([factUpdate], latestText);
+      const responseText = `Noted: ${latestText}.\n\n[${directNext.label}]\n${directNext.suggestedQuestion}`;
       return {
-        text: `Noted: ${latestText}.\n\n[${directNext.label}]\n${directNext.suggestedQuestion}`,
+        text: timelineWarning ? `${timelineWarning}\n\n${responseText}` : responseText,
         model,
         durationMs: 0,
         attempts: 0,
@@ -1511,7 +1518,7 @@ export async function runPlannedTurn(args: { sessionId: string; messages: StudyM
       });
     }
   }
-  let mergedFacts = normalizeConditionalFacts(mergeFacts(args.plan.facts, factUpdates));
+  let mergedFacts = normalizeConditionalFacts(mergeFacts(args.plan.facts, factUpdates), args.plan.requirements);
   let proposedStatus: TurnOutput["currentRequirementStatus"] = call.value.currentRequirementStatus;
   if (current && resolvedChoice) proposedStatus = "completed";
   const currentPendingConfirmation = current?.pendingConfirmation || (current?.recommendedFacts?.length ? { kind: "recommendation" as const, facts: current.recommendedFacts } : null);
@@ -1527,7 +1534,7 @@ export async function runPlannedTurn(args: { sessionId: string; messages: StudyM
       updatedAt: now,
     }));
     factUpdates = mergeFacts(factUpdates, confirmedRecommendationFacts);
-    mergedFacts = normalizeConditionalFacts(mergeFacts(args.plan.facts, factUpdates));
+    mergedFacts = normalizeConditionalFacts(mergeFacts(args.plan.facts, factUpdates), args.plan.requirements);
     proposedStatus = "completed";
   }
   const proposedPendingConfirmation = current && call.value.pendingConfirmation ? {
@@ -1569,7 +1576,7 @@ export async function runPlannedTurn(args: { sessionId: string; messages: StudyM
         updatedAt: now,
       }));
     factUpdates = mergeFacts(factUpdates, fallbackAssumptions);
-    mergedFacts = normalizeConditionalFacts(mergeFacts(args.plan.facts, factUpdates));
+    mergedFacts = normalizeConditionalFacts(mergeFacts(args.plan.facts, factUpdates), args.plan.requirements);
     assumptionFacts = mergedFacts.filter((fact) => current.requiredFactKeys.includes(fact.key) && fact.status === "inferred" && fact.value.trim());
     validation = validateCompletion(current, "completed", mergedFacts, true);
     if (validation.status === "completed") {
