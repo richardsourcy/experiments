@@ -268,10 +268,7 @@ function ensureBaselineCoverage(requirements: PlanRequirement[]) {
   if (!covered(/quantity|order_volume|volume|moq/i)) additions.push(baselineRequirement("quantity", "Quantity", "Quantity and its unit determine MOQ and pricing.", "quantity", "What quantity do you need?"));
   if (!covered(/timeline|delivery_date|lead_time|deadline/i)) additions.push(baselineRequirement("timeline", "Timeline", "The required delivery date determines production and freight feasibility.", "timeline", "When do you need the order delivered?"));
   if (!covered(/destination|postcode|postal|ship_to|delivery_location/i)) additions.push(baselineRequirement("destination", "Destination", "Destination is needed for freight and destination-specific compliance.", "destination", "Where should the order be delivered?"));
-  if (!requirements.some(isGeneralComplianceRequirement)) additions.push(baselineRequirement("compliance", "Certifications and compliance", "Suppliers need to know whether specific certification or testing is required.", "compliance_preference", "Do you require any specific certifications or compliance documents for this product?"));
-  return [...requirements, ...additions].map((requirement) => isGeneralComplianceRequirement(requirement)
-    ? { ...requirement, priority: "essential" as const }
-    : requirement);
+  return [...requirements, ...additions];
 }
 
 function ensureResearchCoverage(draft: Omit<SourcingPlan, "id">, findings: ResearchFinding[]) {
@@ -827,8 +824,7 @@ function applyQuestionAudit(plan: SourcingPlan, audit: QuestionAuditOutput, meta
     const grouped = [...new Set(group.sourceRequirementIds)].flatMap((id) => byId.get(id) ? [byId.get(id)!] : []);
     if (!grouped.length || grouped.some((requirement) => processed.has(requirement.id))) continue;
     grouped.forEach((requirement) => processed.add(requirement.id));
-    const protectedRequirement = grouped.find((requirement) => terminal.has(requirement.status) || (options.protectCurrent !== false && requirement.id === plan.currentRequirementId))
-      || grouped.find(isGeneralComplianceRequirement);
+    const protectedRequirement = grouped.find((requirement) => terminal.has(requirement.status) || (options.protectCurrent !== false && requirement.id === plan.currentRequirementId));
     const base = protectedRequirement || grouped[0];
     const researchFindingIds = [...new Set(grouped.flatMap((requirement) => requirement.researchFindingIds))];
 
@@ -937,6 +933,9 @@ function contextArtifacts(plan: SourcingPlan, current: PlanRequirement | null, n
   const explicitlyLinked = plan.research.filter((finding) => findingIds.has(finding.id));
   const relevantResearch = explicitlyLinked.slice(0, 3);
 
+  const timelineGuidance = current?.requiredFactKeys.some((key) => factConcept(key) === "delivery_timeline")
+    ? ["Timeline calibration: if the buyer gives a deadline of 4 weeks or less, retain that deadline but briefly warn that it is tight and recommend allowing more time. A deadline of 5 weeks or more needs no warning. Do not ask a separate timeline-flexibility question."]
+    : [];
   const nextQuestionBrief: NextQuestionBrief = {
     sourcingGoal: plan.productSummary,
     currentTask: current ? {
@@ -953,7 +952,7 @@ function contextArtifacts(plan: SourcingPlan, current: PlanRequirement | null, n
       clarificationsRemaining,
     } : null,
     guidance: {
-      watchFor: relevantResearch.map((finding) => `${finding.title}: ${finding.whyItMatters}`),
+      watchFor: [...timelineGuidance, ...relevantResearch.map((finding) => `${finding.title}: ${finding.whyItMatters}`)],
       allowedFollowUp: current
         ? clarificationsRemaining > 0
           ? `One targeted clarification remains. Ask it only for materially missing parts of this information group when the latest answer does not satisfy: ${current.completionRule}`
@@ -982,6 +981,26 @@ function normalizedLiteral(value: string) {
 
 function isStandaloneAffirmation(value: string) {
   return /^(?:yes|yeah|yep|sure|ok|okay|correct|right|sounds good|that works|go ahead|please do)[.!]?$/i.test(value.trim());
+}
+
+function deliveryWeeks(value: string) {
+  const normalized = value.toLowerCase().replace(/\b(one|two|three|four|five|six|seven|eight)\b/g, (word) => ({
+    one: "1", two: "2", three: "3", four: "4", five: "5", six: "6", seven: "7", eight: "8",
+  })[word as "one" | "two" | "three" | "four" | "five" | "six" | "seven" | "eight"]);
+  const weeks = normalized.match(/\b(\d+(?:\.\d+)?)\s*(?:week|weeks|wk|wks)\b/);
+  if (weeks) return Number(weeks[1]);
+  const days = normalized.match(/\b(\d+(?:\.\d+)?)\s*(?:day|days)\b/);
+  if (days) return Number(days[1]) / 7;
+  const months = normalized.match(/\b(\d+(?:\.\d+)?)\s*(?:month|months)\b/);
+  if (months) return Number(months[1]) * 4;
+  return null;
+}
+
+function tightDeliveryWarning(facts: SourcingFact[], latestText: string) {
+  const timelineFact = facts.find((fact) => factConcept(fact.key) === "delivery_timeline" && fact.value.trim());
+  const weeks = deliveryWeeks(timelineFact?.value || latestText);
+  if (weeks === null || weeks > 4) return null;
+  return "That is a tight sourcing deadline, and many suppliers may not be able to meet it. We’ll still look for suitable options, but allowing more time would improve supplier availability and pricing. You can update the deadline at any time.";
 }
 
 function isUnmistakableLiteralAnswer(requirement: PlanRequirement, answer: string) {
@@ -1639,6 +1658,10 @@ export async function runPlannedTurn(args: { sessionId: string; messages: StudyM
     finalRfqDurationMs = finalRfq.durationMs;
     finalRfqAttempts = finalRfq.attempts;
     finalRfqReady = looksLikeSupplierReadyRfq(responseText);
+  }
+  const timelineWarning = tightDeliveryWarning(factUpdates, latestText);
+  if (timelineWarning && !/tight (?:sourcing )?(?:deadline|timeline|window)/i.test(responseText)) {
+    responseText = `${timelineWarning}\n\n${responseText}`;
   }
   await saveFacts(plan, args.latestUserMessageId);
   await persistUpdatedPlan(plan);
