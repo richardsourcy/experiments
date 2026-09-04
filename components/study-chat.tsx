@@ -18,6 +18,23 @@ function modelLabel(model: StudyMessage["model_key"]) {
   return model === "terra" ? "Terra" : "Luna";
 }
 
+function latencyTooltip(message: DisplayMessage) {
+  const total = message.duration_ms || 0;
+  const breakdown = message.latency_breakdown;
+  if (!breakdown) return `End-to-end: ${(total / 1000).toFixed(2)}s\nA detailed breakdown was not recorded for this earlier response.`;
+  const rows = [
+    ["Request setup & history", breakdown.requestSetupMs || 0],
+    ["Reply model", breakdown.replyModelMs],
+    ["Plan generation", breakdown.planningMs],
+    ["Question audit", breakdown.auditMs],
+    ["Evaluator", breakdown.evaluatorMs],
+    ["Research", breakdown.researchMs],
+    ["Planner state & app", breakdown.orchestrationOverheadMs || 0],
+    ["Response saving", breakdown.responseSavingMs || 0],
+  ] as const;
+  return [`End-to-end: ${(breakdown.totalMs / 1000).toFixed(2)}s`, ...rows.filter(([, milliseconds]) => milliseconds > 0).map(([label, milliseconds]) => `${label}: ${(milliseconds / 1000).toFixed(2)}s`)].join("\n");
+}
+
 export function StudyChat() {
   const [sessionId, setSessionId] = useState("");
   const [messages, setMessages] = useState<DisplayMessage[]>([]);
@@ -185,7 +202,7 @@ export function StudyChat() {
               {message.content && <p>{message.content}</p>}
               {message.image_url && <img src={message.image_url} alt={message.image_name || "Uploaded image"} />}
               {message.role === "user" && message.pending && <small className="user-meta">Sending…</small>}
-              {message.role === "assistant" && message.routing_reason !== "planner_v3_closing" && <small className="response-meta" title={message.perceived_duration_ms == null ? "End-to-end response time" : "Total work time; perceived time is the wait after you sent the message"}>{message.routing_reason === "planner_v3_fast_path" ? "Plan" : modelLabel(message.model_key)} · {((message.duration_ms || 0) / 1000).toFixed(2)}s{message.perceived_duration_ms == null ? "" : ` (${(message.perceived_duration_ms / 1000).toFixed(2)}s perceived)`} · {message.attempts ?? 1} attempt{message.attempts === 1 ? "" : "s"}</small>}
+              {message.role === "assistant" && message.routing_reason !== "planner_v3_closing" && <small className="response-meta latency-meta" data-latency-tooltip={latencyTooltip(message)} tabIndex={0}>{message.routing_reason === "planner_v3_fast_path" ? "Plan" : modelLabel(message.model_key)} · {((message.duration_ms || 0) / 1000).toFixed(2)}s{message.perceived_duration_ms == null ? "" : ` (${(message.perceived_duration_ms / 1000).toFixed(2)}s perceived)`} · {message.attempts ?? 1} attempt{message.attempts === 1 ? "" : "s"}</small>}
             </div>
           </article>
           {verboseReplies && message.role === "assistant" && debugLogs.filter((log) => log.assistantMessageId === message.id).map((log) => <article className="message-row assistant debug-log" key={log.id}>

@@ -13,13 +13,22 @@ export async function GET(request: NextRequest) {
   const sessionId = request.nextUrl.searchParams.get("sessionId");
   if (!validSessionId(sessionId)) return NextResponse.json({ error: "Invalid study session." }, { status: 400 });
   try {
-    const { data, error } = await adminSupabase().from("study_messages").select("*").eq("session_id", sessionId).order("ordinal");
-    if (error) throw error;
     const supabase = adminSupabase();
+    const [{ data, error }, { data: decisions, error: decisionError }] = await Promise.all([
+      supabase.from("study_messages").select("*").eq("session_id", sessionId).order("ordinal"),
+      supabase.from("study_turn_decisions").select("assistant_message_id, context_snapshot").eq("session_id", sessionId),
+    ]);
+    if (error) throw error;
+    if (decisionError) throw decisionError;
+    const latencyByMessage = new Map((decisions || []).flatMap((decision) => {
+      const breakdown = decision.context_snapshot?._debug?.latencyBreakdown;
+      return decision.assistant_message_id && breakdown ? [[decision.assistant_message_id, breakdown] as const] : [];
+    }));
     const messages = await Promise.all((data || []).map(async (message) => {
-      if (!message.image_object_path) return message;
+      const withLatency = { ...message, latency_breakdown: latencyByMessage.get(message.id) || null };
+      if (!message.image_object_path) return withLatency;
       const { data: signed } = await supabase.storage.from(UPLOAD_BUCKET).createSignedUrl(message.image_object_path, 60 * 30);
-      return { ...message, image_url: signed?.signedUrl || null };
+      return { ...withLatency, image_url: signed?.signedUrl || null };
     }));
     const plan = await loadPlan(sessionId!);
     return NextResponse.json({ messages, suggestedChoices: activeSuggestedChoices(plan) });

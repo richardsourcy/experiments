@@ -2,6 +2,19 @@ export type ModelKey = "luna" | "terra";
 export type Override = "automatic" | ModelKey;
 export type UserIntent = "direct_answer" | "request_recommendation" | "confirm_assumption" | "reject_assumption" | "correction" | "preserve_existing" | "ask_for_clarification" | "side_discussion" | "leave_to_supplier" | "backtrack" | "continue" | "refusal" | "other";
 
+export type LatencyBreakdown = {
+  totalMs: number;
+  replyModelMs: number;
+  planningMs: number;
+  auditMs: number;
+  evaluatorMs: number;
+  researchMs: number;
+  appAndDatabaseMs: number;
+  requestSetupMs?: number;
+  orchestrationOverheadMs?: number;
+  responseSavingMs?: number;
+};
+
 export type RequirementPriority = "essential" | "quote_affecting" | "optional";
 export type RequirementStatus = "not_started" | "in_progress" | "deferred" | "completed" | "user_does_not_know" | "not_applicable" | "invalidated";
 export type FactStatus = "confirmed" | "inferred" | "market_guidance" | "unknown";
@@ -171,6 +184,7 @@ export type StudyMessage = {
   routing_reason: string | null;
   duration_ms: number | null;
   perceived_duration_ms?: number | null;
+  latency_breakdown?: LatencyBreakdown | null;
   attempts: number | null;
   image_object_path: string | null;
   image_name: string | null;

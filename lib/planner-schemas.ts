@@ -115,6 +115,10 @@ export const planOutputSchema = z.object({
 export const turnOutputSchema = z.object({
   intents: z.array(userIntentSchema).min(1).max(3),
   reply: z.string().min(1),
+  choiceResolution: z.object({
+    choice: z.string().min(1).max(60),
+    basis: z.enum(["explicit", "affirmative_last_option"]),
+  }).nullable().describe("The current structured choice selected by the user's answer. For a standalone affirmation after multiple choices, select the final presented choice."),
   factUpdates: z.array(z.object({
     key: z.string().min(1),
     label: z.string().min(1),

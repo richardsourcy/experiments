@@ -3,7 +3,7 @@ import { DEFAULT_MODEL, LEGACY_DEFAULT_TOPIC_ID, MAX_IMAGE_BYTES, UPLOAD_BUCKET 
 import { activeSuggestedChoices, createDiscoveryPlan, createPlan, discoveryReadyForPlanning, isDiscoveryPlan, loadPlan, planIsAudited, planReadyForAudit, recordTurnDecision, runDiscoveryTurn, runPlannedTurn } from "@/lib/planner";
 import { adminSupabase } from "@/lib/supabase";
 import { SOURCY_SYSTEM_PROMPT } from "@/lib/system-prompt";
-import type { ModelKey, Override, StudyMessage } from "@/lib/types";
+import type { LatencyBreakdown, ModelKey, Override, StudyMessage } from "@/lib/types";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -98,6 +98,7 @@ export async function POST(request: NextRequest) {
     let initialTimings = { plannerLatencyMs: 0, researchLatencyMs: 0 };
     let servePreparedPlan = false;
     if (!plan) plan = await createDiscoveryPlan(sessionId);
+    const orchestrationStartedAt = performance.now();
     let result: Awaited<ReturnType<typeof runPlannedTurn>>;
     if (isDiscoveryPlan(plan)) {
       const discovery = await runDiscoveryTurn({
@@ -177,6 +178,7 @@ export async function POST(request: NextRequest) {
         if (auditedCurrent) result.text = `Thanks—I have enough product context to prepare the sourcing questions.\n\n[${auditedCurrent.label}]\n${auditedCurrent.suggestedQuestion}`;
       }
     }
+    const orchestrationFinishedAt = performance.now();
     model = result.model;
     requirementId = result.requirementId;
     decisionReason = result.decisionReason;
@@ -208,7 +210,7 @@ export async function POST(request: NextRequest) {
       image_name: null,
       image_mime_type: null,
     });
-    const decisionId = await recordTurnDecision({ sessionId, userMessageId: userMessage.id, assistantMessageId: assistantMessage.id, result, responseDurationMs: 0 });
+    const decisionRecord = await recordTurnDecision({ sessionId, userMessageId: userMessage.id, assistantMessageId: assistantMessage.id, result, responseDurationMs: 0 });
     const eventId = await recordEvent({
       kind: "response",
       session_id: sessionId,
@@ -235,15 +237,44 @@ export async function POST(request: NextRequest) {
       image_mime_type: null,
     }) : null;
     const responseDurationMs = Math.round(performance.now() - requestStartedAt);
+    const auditMs = Math.min(result.timings.plannerLatencyMs, result.plan.debug?.questionAudit?.durationMs || 0);
+    const evaluatorMs = Math.min(result.durationMs, result.evaluatorTrace.durationMs || 0);
+    const replyModelMs = Math.max(0, result.durationMs - evaluatorMs);
+    const planningMs = Math.max(0, result.timings.plannerLatencyMs - auditMs);
+    const researchMs = result.timings.researchLatencyMs;
+    const measuredWorkMs = replyModelMs + planningMs + auditMs + evaluatorMs + researchMs;
+    const requestSetupMs = Math.max(0, Math.round(orchestrationStartedAt - requestStartedAt));
+    const orchestrationWallMs = Math.max(0, Math.round(orchestrationFinishedAt - orchestrationStartedAt));
+    const orchestrationOverheadMs = Math.max(0, orchestrationWallMs - measuredWorkMs);
+    const responseSavingMs = Math.max(0, responseDurationMs - requestSetupMs - orchestrationWallMs);
+    const latencyBreakdown: LatencyBreakdown = {
+      totalMs: responseDurationMs,
+      replyModelMs,
+      planningMs,
+      auditMs,
+      evaluatorMs,
+      researchMs,
+      appAndDatabaseMs: requestSetupMs + orchestrationOverheadMs + responseSavingMs,
+      requestSetupMs,
+      orchestrationOverheadMs,
+      responseSavingMs,
+    };
     const [messageDuration, decisionDuration, eventDuration] = await Promise.all([
       supabase.from("study_messages").update({ duration_ms: responseDurationMs }).eq("id", assistantMessage.id),
-      supabase.from("study_turn_decisions").update({ response_latency_ms: responseDurationMs }).eq("id", decisionId),
+      supabase.from("study_turn_decisions").update({
+        response_latency_ms: responseDurationMs,
+        context_snapshot: {
+          ...decisionRecord.contextSnapshot,
+          _debug: { ...decisionRecord.contextSnapshot._debug, latencyBreakdown },
+        },
+      }).eq("id", decisionRecord.id),
       supabase.from("study_events").update({ duration_ms: responseDurationMs }).eq("id", eventId),
     ]);
     const durationError = messageDuration.error || decisionDuration.error || eventDuration.error;
     if (durationError) throw new Error(durationError.message);
     assistantMessage.duration_ms = responseDurationMs;
     assistantMessage.perceived_duration_ms = null;
+    assistantMessage.latency_breakdown = latencyBreakdown;
     return NextResponse.json({ userMessage, assistantMessage, closingMessage, suggestedChoices: responseChoices, status: completedNow ? "Sourcing brief complete." : planCompletedNow ? "Preparing the final supplier brief." : result.servedFromPlan ? "Next planned question ready." : `${model === "luna" ? "Luna" : "Terra"} replied.` });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Response failed.";

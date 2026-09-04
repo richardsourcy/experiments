@@ -980,6 +980,10 @@ function normalizedLiteral(value: string) {
   return value.trim().toLowerCase().replace(/[‐‑‒–—]/g, "-").replace(/\s+/g, " ");
 }
 
+function isStandaloneAffirmation(value: string) {
+  return /^(?:yes|yeah|yep|sure|ok|okay|correct|right|sounds good|that works|go ahead|please do)[.!]?$/i.test(value.trim());
+}
+
 function isUnmistakableLiteralAnswer(requirement: PlanRequirement, answer: string) {
   const normalized = normalizedLiteral(answer);
   if (!normalized || normalized.includes("?")) return false;
@@ -1115,13 +1119,20 @@ function syncConditionalRequirementBranches(requirements: PlanRequirement[], fac
 function syncBrandingArtworkBranch(requirements: PlanRequirement[], facts: SourcingFact[]) {
   const customization = requirements.find((requirement) => requirement.requiredFactKeys.some((key) => factConcept(key) === "customization"));
   if (!customization) return requirements;
-  const existingIndex = requirements.findIndex((requirement) => /artwork_(?:readiness|status)|design_readiness/.test(cleanId(`${requirement.id}_${requirement.requiredFactKeys.join("_")}`, "")));
+  const existingIndexes = new Set(requirements.flatMap((requirement, index) => {
+    const identity = cleanId(`${requirement.id}_${requirement.requiredFactKeys.join("_")}`, "");
+    return /(?:artwork|design)_(?:readiness|status|source|artwork|file|reference)/.test(identity) ? [index] : [];
+  }));
+  const genericArtworkIndex = requirements.findIndex((requirement) => requirement.id === "branding_artwork_readiness");
+  const hasSpecificArtworkCoverage = [...existingIndexes].some((index) => index !== genericArtworkIndex);
   const selection = customizationSelection(facts);
   const desiredStatus: RequirementStatus = selection === "custom" ? "not_started" : selection === "unbranded" ? "not_applicable" : "deferred";
-  if (existingIndex >= 0) return requirements.map((requirement, index) => {
-    if (index !== existingIndex) return requirement;
+  if (existingIndexes.size) return requirements.map((requirement, index) => {
+    if (!existingIndexes.has(index)) return requirement;
+    if (index === genericArtworkIndex && hasSpecificArtworkCoverage) return { ...requirement, status: "not_applicable" as const, pendingConfirmation: null };
     if (selection === "custom" && requirement.status === "completed") return requirement;
-    return { ...requirement, status: desiredStatus };
+    if (selection === "custom" && requirement.status === "in_progress") return requirement;
+    return { ...requirement, status: desiredStatus, pendingConfirmation: desiredStatus === "not_applicable" ? null : requirement.pendingConfirmation };
   });
   const artworkRequirement: PlanRequirement = {
     id: "branding_artwork_readiness",
@@ -1430,7 +1441,36 @@ export async function runPlannedTurn(args: { sessionId: string; messages: StudyM
   contextSnapshot.semanticIntents = call.value.intents;
   contextSnapshot.pendingConfirmationProposal = call.value.pendingConfirmation;
   const now = new Date().toISOString();
-  const rawFactUpdates = call.value.factUpdates;
+  const currentChoices = normalizeSuggestedChoices(current?.suggestedChoices);
+  const proposedChoice = call.value.choiceResolution;
+  const hasStoredConfirmation = Boolean(current?.pendingConfirmation?.facts.length || current?.recommendedFacts?.length);
+  const useLastPresentedChoice = Boolean(currentChoices.length > 1 && !hasStoredConfirmation && isStandaloneAffirmation(latestText));
+  const explicitChoice = proposedChoice
+    ? currentChoices.find((choice) => normalizedLiteral(choice) === normalizedLiteral(proposedChoice.choice)) || null
+    : null;
+  const choiceBasis = useLastPresentedChoice ? "affirmative_last_option" as const : proposedChoice?.basis || null;
+  const resolvedChoice = useLastPresentedChoice || proposedChoice?.basis === "affirmative_last_option"
+    ? currentChoices.at(-1) || null
+    : explicitChoice;
+  contextSnapshot.choiceResolution = resolvedChoice && choiceBasis ? { choice: resolvedChoice, basis: choiceBasis } : null;
+  let rawFactUpdates = call.value.factUpdates;
+  if (current && resolvedChoice && choiceBasis) {
+    const currentConcepts = new Set(current.requiredFactKeys.map(factConcept));
+    if (choiceBasis === "affirmative_last_option") {
+      rawFactUpdates = rawFactUpdates.filter((fact) => !currentConcepts.has(factConcept(fact.key)));
+    }
+    const existingUpdateConcepts = new Set(rawFactUpdates.map((fact) => factConcept(fact.key)));
+    const choiceFacts = current.requiredFactKeys
+      .filter((key) => !existingUpdateConcepts.has(factConcept(key)))
+      .map((key) => ({
+        key,
+        label: humanizeFactKey(key),
+        value: resolvedChoice,
+        status: choiceBasis === "affirmative_last_option" ? "inferred" as const : "confirmed" as const,
+        source: choiceBasis === "affirmative_last_option" ? "inference" as const : "user" as const,
+      }));
+    rawFactUpdates = [...rawFactUpdates, ...choiceFacts];
+  }
   let factUpdates = [...new Map(rawFactUpdates.map((fact) => [cleanId(fact.key, "fact"), fact])).entries()].map(([key, fact]): SourcingFact => ({ ...fact, key, sourceMessageId: args.latestUserMessageId, updatedAt: now }));
   const quantityFact = factUpdates.find((fact) => factConcept(fact.key) === "order_quantity" && fact.value.trim());
   const existingQuantityUnit = factUpdates.find((fact) => /^(?:order_)?quantity_unit$/.test(cleanId(fact.key, fact.key)) && fact.value.trim());
@@ -1454,6 +1494,7 @@ export async function runPlannedTurn(args: { sessionId: string; messages: StudyM
   }
   let mergedFacts = normalizeConditionalFacts(mergeFacts(args.plan.facts, factUpdates));
   let proposedStatus: TurnOutput["currentRequirementStatus"] = call.value.currentRequirementStatus;
+  if (current && resolvedChoice) proposedStatus = "completed";
   const currentPendingConfirmation = current?.pendingConfirmation || (current?.recommendedFacts?.length ? { kind: "recommendation" as const, facts: current.recommendedFacts } : null);
   const acceptedPendingConfirmation = semanticIntents.has("confirm_assumption") && Boolean(currentPendingConfirmation?.facts.length);
   contextSnapshot.pendingConfirmationAccepted = acceptedPendingConfirmation;
@@ -1557,6 +1598,9 @@ export async function runPlannedTurn(args: { sessionId: string; messages: StudyM
   }
   let plan: SourcingPlan = { ...args.plan, facts: mergedFacts, requirements, currentRequirementId, updatedAt: now };
   let responseText = call.value.reply;
+  if (resolvedChoice && choiceBasis === "affirmative_last_option") {
+    responseText = `I’ll take that as ${resolvedChoice}. You can correct me if you meant another option.`;
+  }
   if (mayApplyAssumptions && validation.status === "completed" && (assumptionFacts.length || forcedAdvance)) {
     const activeNext = requirements.find((requirement) => requirement.id === currentRequirementId);
     if (activeNext) {
@@ -1582,8 +1626,9 @@ export async function runPlannedTurn(args: { sessionId: string; messages: StudyM
     responseText = `${acknowledgement ? `${acknowledgement}\n\n` : ""}[${current.label}]\n${current.suggestedQuestion}`;
   }
   const activeNext = requirements.find((requirement) => requirement.id === currentRequirementId);
-  if (["completed", "user_does_not_know", "not_applicable"].includes(validation.status) && activeNext && !responseText.includes("?")) {
-    responseText += `\n\n[${activeNext.label}]\n${activeNext.suggestedQuestion}`;
+  if (["completed", "user_does_not_know", "not_applicable"].includes(validation.status) && activeNext) {
+    const acknowledgement = acknowledgementBeforeQuestion(responseText);
+    responseText = `${acknowledgement ? `${acknowledgement}\n\n` : ""}[${activeNext.label}]\n${activeNext.suggestedQuestion}`;
   }
   let finalRfqReady = !currentRequirementId && looksLikeSupplierReadyRfq(responseText);
   let finalRfqDurationMs = 0;
@@ -1624,6 +1669,7 @@ export async function runPlannedTurn(args: { sessionId: string; messages: StudyM
 
 export async function recordTurnDecision(args: { sessionId: string; userMessageId: string; assistantMessageId: string; result: TurnResult; responseDurationMs?: number }) {
   const { result } = args;
+  const contextSnapshot = { ...result.contextSnapshot, _debug: { writerSystemPrompt: result.writerSystemPrompt, writerMessages: result.writerMessages, contextTokenEstimate: result.contextTokenEstimate, evaluatorTrace: result.evaluatorTrace } };
   const { data, error } = await adminSupabase().from("study_turn_decisions").insert({
     session_id: args.sessionId,
     user_message_id: args.userMessageId,
@@ -1637,12 +1683,12 @@ export async function recordTurnDecision(args: { sessionId: string; userMessageI
     decision_reason: result.decisionReason,
     needs_replan: result.needsReplan,
     replan_reason: result.replanReason,
-    context_snapshot: { ...result.contextSnapshot, _debug: { writerSystemPrompt: result.writerSystemPrompt, writerMessages: result.writerMessages, contextTokenEstimate: result.contextTokenEstimate, evaluatorTrace: result.evaluatorTrace } },
+    context_snapshot: contextSnapshot,
     fact_updates: result.factUpdates,
     planner_latency_ms: result.timings.plannerLatencyMs,
     research_latency_ms: result.timings.researchLatencyMs,
     response_latency_ms: args.responseDurationMs ?? result.durationMs,
   }).select("id").single();
   if (error || !data) throw new Error(error?.message || "Could not store the turn decision.");
-  return data.id as string;
+  return { id: data.id as string, contextSnapshot };
 }
