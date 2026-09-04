@@ -125,7 +125,7 @@ function researchDecisionFamily(key: string) {
   if (["sheet_width", "sheet_length", "sheet_dimensions"].includes(concept) || /(?:^|_)(?:width|height|length|depth|diameter|dimensions|size)(?:_|$)/.test(key)) return "dimensions";
   if (concept === "units_per_pack") return "units_per_pack";
   if (concept === "order_quantity" || /^(?:order_)?quantity_unit$/.test(key)) return "order_quantity";
-  if (["destination_country", "destination_postcode"].includes(concept) || /destination|postcode|postal|zip/.test(key)) return "destination";
+  if (["destination_country", "destination_locality"].includes(concept) || /destination|city|postcode|postal|zip/.test(key)) return "destination";
   return concept;
 }
 
@@ -133,7 +133,7 @@ function questionForResearchFamily(family: string, keys: string[], fallback: str
   if (family === "units_per_pack") return "How many sheets or units should each box or pack contain?";
   if (family === "dimensions") return "What dimensions do you need, or may we use a standard size?";
   if (family === "order_quantity") return "What total quantity do you need, and in what unit?";
-  if (family === "destination") return "Which country and postcode or city should the order be delivered to?";
+  if (family === "destination") return "Which country and city or postcode should the order be delivered to?";
   if (keys.length === 1) return `What ${humanizeFactKey(keys[0]).toLowerCase()} do you need?`;
   return fallback;
 }
@@ -393,7 +393,7 @@ function fallbackPlan(sessionId: string, version: number, reason: string | null,
     requirement("target_price", "Target price", "A target helps suppliers recommend feasible construction and quote options.", ["target_price"], "Do you have a target unit price or budget?"),
     requirement("quantity", "Quantity", "Total quantity and variant splits directly affect MOQ and unit pricing.", ["quantity"], "What total quantity do you need, including any split across variants?"),
     requirement("timeline", "Timeline", "Required delivery timing determines production and shipping feasibility.", ["timeline"], "When do you need the order delivered?"),
-    requirement("destination", "Destination", "Country and postcode are needed for compliance and shipping estimates.", ["destination_country", "destination_postcode"], "Which country and postcode or city should the order ship to?"),
+    requirement("destination", "Destination", "Country and a city or postcode are needed for compliance and shipping estimates.", ["destination_country", "destination_city_or_postcode"], "Which country and city or postcode should the order ship to?"),
     requirement("compliance", "Certifications and compliance", "Product use and destination may require testing or certification.", ["compliance_preference"], "Do you have required certifications, or should suppliers follow the relevant standards for the product and destination?"),
   ];
   requirements[0].status = "in_progress";
@@ -1075,7 +1075,7 @@ function factConcept(key: string) {
   if (/certification|compliance|required_certifications|required_product_standard|required_conformity_evidence|conformity_documents?/.test(normalized)) return "compliance";
   if (/target.*(?:price|budget)|budget_status|commercial_target/.test(normalized)) return "budget";
   if (/destination_country|delivery_country|ship_to_country/.test(normalized)) return "destination_country";
-  if (/postcode|postal_code|zip_code/.test(normalized)) return "destination_postcode";
+  if (/(?:destination|delivery|ship_to)_(?:city|locality|city_or_postcode)|postcode|postal_code|zip_code/.test(normalized)) return "destination_locality";
   return normalized;
 }
 
